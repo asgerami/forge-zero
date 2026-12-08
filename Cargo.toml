@@ -1,0 +1,21 @@
+[package]
+name = "forge-zero"
+version = "0.1.0"
+edition = "2021"
+description = "Forge Zero: self-optimizing WASM sandbox for agents (tiny WASM microkernel + live self-optimization + proof before hot-swap)"
+license = "MIT"
+
+[[bin]]
+name = "forge"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+wasmi = "0.51"
+wat = "1"
+serde_json = "1"
+libloading = "0.8"
+
+[profile.release]
+opt-level = 2
+debug = false
