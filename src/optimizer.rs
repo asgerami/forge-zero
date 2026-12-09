@@ -728,14 +728,36 @@ where
 
 // ---------------------------------------------------------------- Compile + load
 
-/// Base directory for optimizer work dirs: `.forge/opt/` under the
-/// current directory (disk-backed, gitignored), falling back to the
-/// system temp dir when the CWD is not writable.
+/// Base directory for optimizer work dirs, first writable of:
+/// `$FORGE_OPT_DIR`, the per-user cache dir (`$XDG_CACHE_HOME` or
+/// `~/.cache` on Linux, `~/Library/Caches` on macOS, `%LOCALAPPDATA%`
+/// on Windows) under `forge-zero/opt`, then the system temp dir.
+/// The cache dir comes before temp because `/tmp` is often a small
+/// tmpfs or mounted `noexec`, which breaks loading the compiled library.
 fn opt_base_dir() -> PathBuf {
-    if let Ok(cwd) = std::env::current_dir() {
-        let disk = cwd.join(".forge").join("opt");
-        if std::fs::create_dir_all(&disk).is_ok() {
-            return disk;
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(d) = env("FORGE_OPT_DIR") {
+        candidates.push(d);
+    }
+    let cache = if cfg!(windows) {
+        env("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        env("HOME").map(|h| h.join("Library").join("Caches"))
+    } else {
+        env("XDG_CACHE_HOME").or_else(|| env("HOME").map(|h| h.join(".cache")))
+    };
+    if let Some(c) = cache {
+        candidates.push(c.join("forge-zero").join("opt"));
+    }
+    candidates.push(std::env::temp_dir().join("forge-zero-opt"));
+    for dir in candidates {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
         }
     }
     std::env::temp_dir()

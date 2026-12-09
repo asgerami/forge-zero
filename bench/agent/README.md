@@ -30,12 +30,12 @@ python3 bench/agent/run.py --check
 cargo build --release
 python3 -m venv .venv && .venv/bin/pip install -r bench/agent/requirements.txt
 ant auth login   # or set ANTHROPIC_API_KEY
-.venv/bin/python bench/agent/run.py                         # all tasks
-.venv/bin/python bench/agent/run.py --tasks roman,balanced  # some
-.venv/bin/python bench/agent/run.py --effort high --model claude-sonnet-5-5
+.venv/bin/python bench/agent/run.py --model <model-id>                         # all tasks
+.venv/bin/python bench/agent/run.py --model <model-id> --tasks roman,balanced  # some
+.venv/bin/python bench/agent/run.py --model <model-id> --effort high
 ```
 
-Defaults: `claude-opus-5-5`, effort `medium`, at most 20 model
+`--model` takes any Claude model id. Defaults: effort `medium`, at most 20 model
 requests per task, prompt caching on, and server-side refusal
 fallbacks on (a declined request is retried on a fallback model; the
 report lists which model served each task). A full run is roughly

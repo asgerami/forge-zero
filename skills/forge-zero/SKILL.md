@@ -14,7 +14,7 @@ halves:
    `host.kv_put` (numeric KV), plus string I/O (`host.log_str`,
    `host.kv_put_str`, `host.kv_get_str`), a `main_str` string return,
    and the ForgeLang bridge `host.forge_call` (see below).
-   v0.5 adds capability manifests (`--caps caps.json`): scoped fs
+   Capability manifests (`--caps caps.json`) add: scoped fs
    (`host.fs_read` / `host.fs_write`, one allowed dir only),
    env (`host.env_get`, listed names only), and plain-HTTP fetch
    (`host.http_fetch`, listed hostnames only, no TLS yet). Without
@@ -50,7 +50,9 @@ at optimize time; `forge run`, `forge demo`, `forge bench`, `forge kv`,
 and `forge serve` do not. To test the installer without a real
 release: `sh install.sh --from-file ./forge-linux-x86_64.tar.gz`.
 Build from source instead: `cargo build --release -j1`, then
-`./target/release/forge demo`. Release notes: `RELEASES.md`.
+`./target/release/forge demo`. Release notes: `RELEASES.md`. Compiled libraries go to
+`~/.cache/forge-zero/opt` (or `$FORGE_OPT_DIR`); old ones are pruned
+after an hour.
 
 ## The forge_eval loop (start here)
 
@@ -104,13 +106,13 @@ of its callers. Big arguments and results are previewed, not echoed.
 - Find the hot function: `forge profile`
 - Make it fast, with proof: `forge optimize --fn fib`
 - Float / string / array functions, with proof: `forge optimize --fn float_sum`, `--fn str_len`, `--fn arr_total`, `--fn float_mean` (4 args), `--fn arr_mean`
-- v0.3 demo program: `forge profile --file examples/v03.forge`, `forge optimize --fn float_sum --file examples/v03.forge`
+- Mixed-type demo program: `forge profile --file examples/v03.forge`, `forge optimize --fn float_sum --file examples/v03.forge`
 - See the whole story: `forge demo`
 - Compare against hand-written Rust: `forge bench`
 - Remember a string across runs: `forge kv set hello world`,
   `forge kv get hello`, `forge kv list`
 - Remember a number across runs: `forge kv set-num 3 99`,
-  `forge kv get-num 3` (persistent since v0.4, same `.forge/kv.json`)
+  `forge kv get-num 3` (same `.forge/kv.json`)
 - Let a guest use the persistent store: `forge run guest.wat --persistent-kv`
 - Auto-optimize on file change: `forge watch examples/fib.forge --once`
   (or without `--once` to keep watching; poll 500 ms, Ctrl-C to stop)
@@ -127,7 +129,7 @@ reads `memory[ptr..ptr+len]`. `host.kv_get_str` returns bytes
 written, `-1` if the key is missing, `-2` if the output buffer is
 too small. See `examples/hello_str.wat`.
 
-## WASM → ForgeLang bridge protocol (v0.4)
+## WASM → ForgeLang bridge protocol
 
 A guest imports `host.forge_call(name_ptr, name_len, args_ptr,
 args_count) -> i64` to call a ForgeLang function by name. The name
@@ -140,7 +142,7 @@ i64). Unknown function, wrong arg count, or a string/array result
 returns `i64::MIN` and logs the error on the host. See
 `examples/bridge.wat` and the README section.
 
-## Capabilities (v0.5)
+## Capabilities
 
 A run may be given a manifest: `forge run guest.wat --caps caps.json`.
 

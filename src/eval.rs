@@ -551,6 +551,14 @@ fn optimize_step(
     (optimize_json(&rep), swapped)
 }
 
+/// True when a differential proof actually tested inputs (a proof
+/// object with zero inputs and zero mismatches means none ran).
+pub(crate) fn proof_ran(p: &Json) -> bool {
+    ["passed_inputs", "both_failed", "mismatches"]
+        .iter()
+        .any(|k| p[*k].as_u64().unwrap_or(0) > 0)
+}
+
 /// Human-readable rendering of an eval result, for the CLI.
 pub fn render_text(j: &Json) -> String {
     let mut out = String::new();
@@ -643,7 +651,7 @@ pub fn render_text(j: &Json) -> String {
             out.push_str(&format!(" ({r})"));
         }
         out.push('\n');
-        if let Some(p) = o.get("proof") {
+        if let Some(p) = o.get("proof").filter(|p| proof_ran(p)) {
             out.push_str(&format!(
                 "  proof: {} inputs agreed, {} failed in both engines, {} mismatches (seed {})\n",
                 p["passed_inputs"], p["both_failed"], p["mismatches"], p["seed"]

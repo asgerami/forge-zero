@@ -37,11 +37,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 
-# $ per million tokens: input, output, cache read, cache write (5 min).
+# $ per million tokens: input, output, cache read, cache write (5 min),
+# by model family (matched against the model id). Check current prices
+# before trusting the report's cost column; unknown models show no cost.
 PRICES = {
-    "claude-opus-5-5": (4.00, 20.00, 0.20, 5.00),
-    "claude-sonnet-5-5": (2.00, 10.00, 0.10, 2.50),
-    "claude-haiku-5-5": (0.10, 0.50, 0.01, 0.125),
+    "opus": (4.00, 20.00, 0.20, 5.00),
+    "sonnet": (2.00, 10.00, 0.10, 2.50),
+    "haiku": (0.10, 0.50, 0.01, 0.125),
 }
 
 SYSTEM = """You have access to Forge Zero through the forge_eval tool.
@@ -266,7 +268,7 @@ def run_task(client, args, binary: str, task: dict, out_dir: Path) -> dict:
 
 
 def cost(model: str, usage) -> float | None:
-    p = PRICES.get(model)
+    p = next((v for k, v in PRICES.items() if k in model), None)
     if not p:
         return None
     return round((usage["input"] * p[0] + usage["output"] * p[1]
@@ -360,7 +362,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check", action="store_true", help="validate tasks with their reference solutions (no API calls)")
     ap.add_argument("--forge", help="forge binary (default: target/release/forge, then PATH)")
-    ap.add_argument("--model", default="claude-opus-5-5")
+    ap.add_argument("--model", help="model id to benchmark (required unless --check)")
     ap.add_argument("--effort", default="medium", choices=["low", "medium", "high", "xhigh", "max"])
     ap.add_argument("--tasks", help="comma-separated task ids (default: all)")
     ap.add_argument("--max-requests", type=int, default=20, help="model requests per task")
@@ -379,6 +381,8 @@ def main():
 
     if args.check:
         sys.exit(check_tasks(binary, tasks))
+    if not args.model:
+        ap.error("--model is required for a real run (e.g. --model <model-id>)")
 
     import anthropic  # only needed for real runs
 

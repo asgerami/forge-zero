@@ -2,8 +2,12 @@
 name = "forge-zero"
 version = "0.6.0"
 edition = "2021"
-description = "Forge Zero: self-optimizing WASM sandbox for agents (tiny WASM microkernel + live self-optimization + proof before hot-swap)"
+description = "Local MCP server and CLI that lets AI agents run code safely: a WASM sandbox, plus a small language whose hot functions are compiled to Rust and proven equivalent before they are swapped in"
 license = "MIT"
+repository = "https://github.com/asgerami/forge-zero"
+readme = "README.md"
+keywords = ["mcp", "sandbox", "wasm", "agents", "jit"]
+categories = ["command-line-utilities", "wasm", "development-tools"]
 
 [[bin]]
 name = "forge"
