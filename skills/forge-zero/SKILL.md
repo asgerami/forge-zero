@@ -5,7 +5,7 @@ make a hot function faster without changing what it computes.
 
 ## What it is
 
-Forge Zero is a single local binary (`forge`, v0.5.0). It has three
+Forge Zero is a single local binary (`forge`, v0.6.0). It has three
 halves:
 
 1. A WASM microkernel sandbox (wasmi, pure Rust). Guests run with
@@ -40,7 +40,7 @@ No Rust needed for install or for most commands:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh | sh
-forge --version   # forge 0.5.0
+forge --version   # forge 0.6.0
 ```
 
 Installs to `$HOME/.local/bin` (no sudo). Windows: download

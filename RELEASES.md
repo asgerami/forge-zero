@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh
 ```
 
 That detects Linux/macOS + x86_64/arm64, downloads the matching asset
-for the latest release (falling back to v0.4.0 if the Releases API is
+for the latest release (falling back to v0.5.0 if the Releases API is
 unreachable), and installs to `$HOME/.local/bin` (no sudo). Windows:
 download `forge-windows-x86_64.zip` from the Releases page and put
 `forge.exe` on your PATH.
@@ -30,7 +30,7 @@ sh install.sh --from-file ./forge-linux-x86_64.tar.gz
 # or: FORGE_INSTALL_FROM_FILE=./forge-linux-x86_64.tar.gz sh install.sh
 ```
 
-## Unreleased
+## v0.6.0 (2026-12-09, tag `v0.6.0` — pending)
 
 The agent loop: an agent with only `forge serve` can write a function,
 test it, fix it from the errors, and get it compiled, in one tool.
@@ -73,7 +73,7 @@ test it, fix it from the errors, and get it compiled, in one tool.
   `initialize` returns usage instructions.
 - Generated Rust is compiled as edition 2021.
 
-## v0.5.0 (2026-12-09, tag `v0.5.0` — pending)
+## v0.5.0 (2026-12-09, tag `v0.5.0`, released)
 
 - Capability manifest: `forge run guest.wat --caps caps.json` — scoped fs (`host.fs_read` / `host.fs_write`, one allowed dir), env allow-list (`host.env_get`), plain-HTTP fetch for listed hostnames only (`host.http_fetch`, no TLS yet).
 - Compiled WASM from Rust: `examples/rust-guest` builds to `wasm32-unknown-unknown` and runs (result 99, logs [42]).

@@ -4,9 +4,9 @@ Measured on this VM (4 CPUs, ~7.8 GB RAM, Rust 1.100.1,
 `cargo build --release -j1`, binary `target/release/forge`).
 Numbers vary a few percent run to run; the tables below are one full
 `forge demo` run and one separate `forge bench` run the same day.
-Latest version first (v0.5.0); older versions below for comparison.
+Latest version first (v0.6.0); older versions below for comparison.
 
-## Unreleased (agent loop) — `forge bench` and `forge demo` section 8
+## v0.6.0 (agent loop) — `forge bench` and `forge demo` section 8
 
 Same VM (4 CPUs), Rust 1.97, binary 3,982,600 bytes (4.0 MB).
 

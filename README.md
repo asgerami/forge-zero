@@ -11,7 +11,7 @@ curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh
 forge demo
 ```
 
-That installs `forge 0.5.0` to `$HOME/.local/bin`, no sudo, no Rust needed. Then `forge demo` runs the whole story in a few seconds: a sandbox guest, a loop-bomb killed by fuel, fib optimized with proof, a benchmark table, and an agent writing, fixing and getting a function compiled through `forge_eval`.
+That installs `forge 0.6.0` to `$HOME/.local/bin`, no sudo, no Rust needed. Then `forge demo` runs the whole story in a few seconds: a sandbox guest, a loop-bomb killed by fuel, fib optimized with proof, a benchmark table, and an agent writing, fixing and getting a function compiled through `forge_eval`.
 
 Or download your platform from [Releases](https://github.com/asgerami/forge-zero/releases):
 `forge-linux-x86_64.tar.gz` · `forge-macos-arm64.tar.gz` · `forge-windows-x86_64.zip`
@@ -108,7 +108,7 @@ Builtins: `len`, `push`, `sum_arr`, `mean_arr`, `abs`, `min`, `max`, `int`, `flo
 
 ## Numbers
 
-From `forge bench` on this machine (4 CPUs, Rust 1.97), current `main` branch. Binary 4.0 MB, sandbox boot 0.06 ms.
+From `forge bench` on this machine (4 CPUs, Rust 1.97), v0.6.0. Binary 4.0 MB, sandbox boot 0.06 ms.
 
 | function | interpreted | compiled | hand-written | speedup |
 |---|---|---|---|---|
@@ -128,7 +128,7 @@ cargo build --release   # use -j1 if memory is tight
 ./target/release/forge demo
 ```
 
-Tests: `cargo test -j1` — 66 tests, 50 unit + 16 integration.
+Tests: `cargo test -j1` — 105 tests, 88 unit + 17 integration.
 
 ## Docs
 
@@ -139,6 +139,6 @@ Tests: `cargo test -j1` — 66 tests, 50 unit + 16 integration.
 
 ## Roadmap
 
-- v0.6 Agent API: `forge serve --http`, Python and JavaScript clients, MCP parity
+- v0.7 Agent API: `forge serve --http`, Python and JavaScript clients, MCP parity
 - ForgeLang: `for` loops, maps, structs; shrinking of proof counterexamples
 - `forge watch` via inotify instead of polling every 500 ms
