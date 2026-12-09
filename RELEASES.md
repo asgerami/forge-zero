@@ -30,6 +30,28 @@ sh install.sh --from-file ./forge-linux-x86_64.tar.gz
 # or: FORGE_INSTALL_FROM_FILE=./forge-linux-x86_64.tar.gz sh install.sh
 ```
 
+## v0.4.0 (2026-12-09, tag `v0.4.0` — pending, no tags exist yet)
+
+What changed vs v0.3.0 (numbers copied from BENCHMARKS.md, same machine):
+
+- Persistent numeric KV: `forge kv set-num 3 99` / `forge kv get-num 3`,
+  same `.forge/kv.json` as string KV (two-section format; old flat
+  files migrate on load). Sandbox numeric KV is persistent with
+  `--persistent-kv`, in-memory otherwise.
+- WASM → ForgeLang bridge: guests import `host.forge_call` to call
+  ForgeLang functions (compiled if hot-swapped, interpreted
+  otherwise). `examples/bridge.wat` logs `[55, 5050, 21]`; `forge
+  demo` section 6 covers it.
+- Smaller binary: 5,944,600 -> 3,505,368 bytes (41% smaller) from
+  `strip = true`, `lto = "fat"`, `codegen-units = 1`. No
+  dependencies removed. Clean build 2m21s (was 2m38s).
+- Second proof oracle for fib/sum/is_prime (independent iterative
+  Rust reference). Proof now reports skipped inputs: `forge optimize
+  --fn is_prime_from` gives tested=1030, skipped=6, mismatches=0.
+- 10 MCP tools (added `forge_kv_get_num`, `forge_kv_set_num`).
+- 50 tests passing (39 unit + 11 integration). `forge bench`:
+  fib 193 ms -> 412 us, 468x, opt/hand 1.02x.
+
 ## v0.2.0 (2026-12-08, tag `v0.2.0` — pending, see RELEASE_CHECKLIST.md)
 
 What changed vs v0.1.0 (numbers copied from BENCHMARKS.md, same machine):

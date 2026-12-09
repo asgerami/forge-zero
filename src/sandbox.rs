@@ -28,31 +28,63 @@
 //! UTF-8 (lossy). Max string length is 1 MiB. See
 //! `examples/hello_str.wat`.
 //!
-//! Persistent KV (v0.2): by default sandbox KV is in-memory and
-//! namespaced per guest. With `SandboxOptions { persistent_kv: true }`
-//! (CLI: `forge run --persistent-kv`, or env `FORGE_PERSISTENT_KV=1`)
-//! the string KV is loaded from the persistent store
-//! (`crate::kv::KvStore`, `.forge/kv.json` in the CWD, or
-//! `$FORGE_KV_PATH`) at start and flushed back when the guest
-//! finishes cleanly. Numeric KV stays in-memory even then.
+//! Persistent KV (v0.2 strings, v0.4 numbers): by default sandbox
+//! KV is in-memory and namespaced per guest. With
+//! `SandboxOptions { persistent_kv: true }` (CLI:
+//! `forge run --persistent-kv`, or env `FORGE_PERSISTENT_KV=1`)
+//! both the string and the numeric KV are loaded from the
+//! persistent store (`crate::kv::KvStore`, `.forge/kv.json` in the
+//! CWD, or `$FORGE_KV_PATH`) at start and flushed back when the
+//! guest finishes cleanly.
+//!
+//! ForgeLang bridge (v0.4): a guest may import
+//! `host.forge_call(name_ptr, name_len, args_ptr, args_count) -> i64`
+//! to call a ForgeLang function by name. The name is a string in
+//! guest memory; the args are i64 values in guest memory
+//! (`args_count` of them, little-endian, at `args_ptr`). The call
+//! is dispatched through the host's ForgeApp (interpreter, or the
+//! compiled version if that function was hot-swapped). The return
+//! is the i64 result, or the bit pattern of an f64 result
+//! (`f64::to_bits` as i64) — the guest knows which from the
+//! function it called. Unknown function, wrong arg count, or a
+//! string/array result returns `i64::MIN` and logs the error in
+//! `logs_str`. String/array arguments are not supported through
+//! the bridge in v0.4 (int args only). A guest that does not import
+//! `forge_call` is unaffected; runs without a bridge registered
+//! also return `i64::MIN` for the call.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::Instant;
 
 use wasmi::{Caller, Config, Engine, Extern, Linker, Module, Store, StoreLimitsBuilder};
 
 use crate::kv::KvStore;
+use crate::lang::Value;
+
+/// A ForgeLang call dispatcher, supplied by the host (usually a
+/// `ForgeApp::bridge_fn`). Takes a function name and int arguments,
+/// returns the result value. The sandbox calls it from inside a
+/// guest's `host.forge_call` import.
+pub type BridgeFn = Arc<dyn Fn(&str, &[Value]) -> Result<Value, String> + Send + Sync>;
 
 /// Maximum length of a single string passed through guest memory.
 pub const MAX_STR_LEN: usize = 1_048_576;
 
-#[derive(Debug, Default)]
+/// Sentinel returned by `host.forge_call` when the call failed
+/// (unknown function, wrong args, no bridge, non-numeric result).
+/// A real result can never be confused with it by the host, because
+/// the host also logs the failure in `logs_str`.
+pub const BRIDGE_ERROR: i64 = i64::MIN;
+
+#[derive(Default)]
 pub struct HostState {
     pub kv: HashMap<i32, i32>,
     pub logs: Vec<i32>,
     pub str_kv: HashMap<String, String>,
     pub logs_str: Vec<String>,
     pub limits: wasmi::StoreLimits,
+    pub bridge: Option<BridgeFn>,
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +152,23 @@ fn read_mem_str(caller: &Caller<'_, HostState>, ptr: i32, len: i32) -> Result<St
     mem.read(caller, ptr as usize, &mut buf)
         .map_err(|e| format!("memory read out of bounds: {e}"))?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Read `count` little-endian i64 values from guest linear memory,
+/// bounds-checked. Used by the ForgeLang bridge for its arg array.
+fn read_mem_i64s(caller: &Caller<'_, HostState>, ptr: i32, count: i32) -> Result<Vec<i64>, String> {
+    if ptr < 0 || count < 0 || count as usize > 1024 {
+        return Err(format!("i64 array out of bounds: ptr={ptr} count={count}"));
+    }
+    let mem = caller
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .ok_or_else(|| "guest has no exported memory".to_string())?;
+    let mut buf = vec![0u8; count as usize * 8];
+    mem.read(caller, ptr as usize, &mut buf)
+        .map_err(|e| format!("memory read out of bounds: {e}"))?;
+    let (chunks, _) = buf.as_chunks::<8>();
+    Ok(chunks.iter().map(|c| i64::from_le_bytes(*c)).collect())
 }
 
 /// Write bytes into guest linear memory, bounds-checked.
@@ -199,6 +248,53 @@ fn link_host_funcs(linker: &mut Linker<HostState>) -> Result<(), String> {
     linker
         .func_wrap(
             "host",
+            "forge_call",
+            |mut caller: Caller<'_, HostState>,
+             name_ptr: i32,
+             name_len: i32,
+             args_ptr: i32,
+             args_count: i32|
+             -> i64 {
+                let fail = |caller: &mut Caller<'_, HostState>, msg: String| {
+                    caller
+                        .data_mut()
+                        .logs_str
+                        .push(format!("forge_call error: {msg}"));
+                    BRIDGE_ERROR
+                };
+                let name = match read_mem_str(&caller, name_ptr, name_len) {
+                    Ok(n) => n,
+                    Err(e) => return fail(&mut caller, e),
+                };
+                let arg_ints = match read_mem_i64s(&caller, args_ptr, args_count) {
+                    Ok(a) => a,
+                    Err(e) => return fail(&mut caller, e),
+                };
+                let args: Vec<Value> = arg_ints.into_iter().map(Value::Int).collect();
+                let bridge = match caller.data().bridge.clone() {
+                    Some(b) => b,
+                    None => {
+                        return fail(
+                            &mut caller,
+                            "no ForgeLang bridge registered for this run".to_string(),
+                        );
+                    }
+                };
+                match bridge(&name, &args) {
+                    Ok(Value::Int(n)) => n,
+                    Ok(Value::Float(x)) => x.to_bits() as i64,
+                    Ok(other) => fail(
+                        &mut caller,
+                        format!("{name} returned {other:?}, not a number"),
+                    ),
+                    Err(e) => fail(&mut caller, format!("{name}: {e}")),
+                }
+            },
+        )
+        .map_err(|e| format!("link host.forge_call: {e}"))?;
+    linker
+        .func_wrap(
+            "host",
             "kv_get_str",
             |mut caller: Caller<'_, HostState>,
              kptr: i32,
@@ -231,6 +327,17 @@ pub fn run_wasm_bytes_with_options(
     wasm: &[u8],
     opts: SandboxOptions,
 ) -> Result<RunOutcome, String> {
+    run_wasm_bytes_with_bridge(wasm, opts, None)
+}
+
+/// Same as `run_wasm_bytes_with_options`, but with a ForgeLang
+/// bridge registered: guests importing `host.forge_call` can call
+/// ForgeLang functions through `bridge`.
+pub fn run_wasm_bytes_with_bridge(
+    wasm: &[u8],
+    opts: SandboxOptions,
+    bridge: Option<BridgeFn>,
+) -> Result<RunOutcome, String> {
     let boot_start = Instant::now();
     let mut config = Config::default();
     config.consume_fuel(true);
@@ -238,13 +345,18 @@ pub fn run_wasm_bytes_with_options(
     let module =
         Module::new(&engine, wasm).map_err(|e| format!("WASM validation/compile error: {e}"))?;
 
-    // Persistent string KV: seed from disk, flush back on clean finish.
+    // Persistent KV: seed both string and numeric KV from disk,
+    // flush both back on clean finish.
     let mut persistent: Option<KvStore> = None;
     let mut seed: HashMap<String, String> = HashMap::new();
+    let mut seed_num: HashMap<i32, i32> = HashMap::new();
     if opts.persistent_kv {
         let store = KvStore::open()?;
         for (k, v) in store.list() {
             seed.insert(k, v);
+        }
+        for (k, v) in store.list_num() {
+            seed_num.insert(k, v);
         }
         persistent = Some(store);
     }
@@ -253,11 +365,12 @@ pub fn run_wasm_bytes_with_options(
         .memory_size(opts.memory_mb * 1024 * 1024)
         .build();
     let state = HostState {
-        kv: HashMap::new(),
+        kv: seed_num,
         logs: Vec::new(),
         str_kv: seed,
         logs_str: Vec::new(),
         limits,
+        bridge,
     };
     let mut store = Store::new(&engine, state);
     store.limiter(|s: &mut HostState| &mut s.limits as &mut dyn wasmi::ResourceLimiter);
@@ -319,6 +432,10 @@ pub fn run_wasm_bytes_with_options(
         if let Err(e) = kv_store.replace_all(&map) {
             eprintln!("warning: failed to flush persistent KV: {e}");
         }
+        let num_map: BTreeMap<i32, i32> = kv.iter().map(|(k, v)| (*k, *v)).collect();
+        if let Err(e) = kv_store.replace_num_all(&num_map) {
+            eprintln!("warning: failed to flush persistent numeric KV: {e}");
+        }
     }
 
     Ok(RunOutcome {
@@ -369,6 +486,16 @@ pub fn run_wasm_file(path: &str, fuel: u64, memory_mb: usize) -> Result<RunOutco
 pub fn run_wasm_file_with_options(path: &str, opts: SandboxOptions) -> Result<RunOutcome, String> {
     let bytes = load_wasm_bytes(path)?;
     run_wasm_bytes_with_options(&bytes, opts)
+}
+
+/// Run a guest file with a ForgeLang bridge registered.
+pub fn run_wasm_file_with_bridge(
+    path: &str,
+    opts: SandboxOptions,
+    bridge: Option<BridgeFn>,
+) -> Result<RunOutcome, String> {
+    let bytes = load_wasm_bytes(path)?;
+    run_wasm_bytes_with_bridge(&bytes, opts, bridge)
 }
 
 #[cfg(test)]
@@ -474,6 +601,134 @@ mod tests {
         let wasm = wat::parse_str(wat).unwrap();
         let out = run_wasm_bytes(&wasm, 1_000_000, 16).unwrap();
         assert_eq!(out.result, -1);
+    }
+
+    #[test]
+    fn bridge_calls_forge_function_and_returns_int() {
+        // A stub bridge: fib(10) -> 55, sum(100) -> 5050.
+        let bridge: BridgeFn = Arc::new(|name: &str, args: &[Value]| match (name, args) {
+            ("fib", [Value::Int(10)]) => Ok(Value::Int(55)),
+            ("sum", [Value::Int(100)]) => Ok(Value::Int(5050)),
+            _ => Err(format!("unknown function: {name}")),
+        });
+        let wat = r#"
+        (module
+          (import "host" "forge_call" (func $call (param i32 i32 i32 i32) (result i64)))
+          (import "host" "log" (func $log (param i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "fib")
+          (func (export "main") (result i32)
+            (i64.store (i32.const 64) (i64.const 10))
+            (call $log (i32.wrap_i64 (call $call (i32.const 0) (i32.const 3) (i32.const 64) (i32.const 1))))
+            (i32.const 0)))
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let out =
+            run_wasm_bytes_with_bridge(&wasm, SandboxOptions::default(), Some(bridge)).unwrap();
+        assert_eq!(out.logs, vec![55]);
+    }
+
+    #[test]
+    fn bridge_unknown_function_returns_sentinel_and_logs() {
+        let bridge: BridgeFn =
+            Arc::new(|name: &str, _args: &[Value]| Err(format!("unknown function: {name}")));
+        let wat = r#"
+        (module
+          (import "host" "forge_call" (func $call (param i32 i32 i32 i32) (result i64)))
+          (import "host" "log" (func $log (param i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "nope")
+          (func (export "main") (result i32)
+            (call $log (i32.const 1))
+            (drop (call $call (i32.const 0) (i32.const 4) (i32.const 64) (i32.const 0)))
+            (i32.const 0)))
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let out =
+            run_wasm_bytes_with_bridge(&wasm, SandboxOptions::default(), Some(bridge)).unwrap();
+        assert_eq!(out.logs, vec![1]);
+        assert!(
+            out.logs_str.iter().any(|s| s.contains("nope")),
+            "logs_str: {:?}",
+            out.logs_str
+        );
+    }
+
+    #[test]
+    fn bridge_without_registration_returns_sentinel() {
+        // No bridge at all: the call fails cleanly instead of trapping.
+        let wat = r#"
+        (module
+          (import "host" "forge_call" (func $call (param i32 i32 i32 i32) (result i64)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "fib")
+          (func (export "main") (result i32)
+            (i64.store (i32.const 64) (i64.const 10))
+            (if (result i32) (i64.eq (call $call (i32.const 0) (i32.const 3) (i32.const 64) (i32.const 1)) (i64.const -9223372036854775808))
+              (then (i32.const 1))
+              (else (i32.const 0)))))
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let out = run_wasm_bytes(&wasm, 1_000_000, 16).unwrap();
+        assert_eq!(out.result, 1);
+    }
+
+    #[test]
+    fn bridge_float_result_comes_back_as_bits() {
+        let bridge: BridgeFn = Arc::new(|_name: &str, _args: &[Value]| Ok(Value::Float(2.5)));
+        let wat = r#"
+        (module
+          (import "host" "forge_call" (func $call (param i32 i32 i32 i32) (result i64)))
+          (import "host" "log" (func $log (param i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "f")
+          (func (export "main") (result i32)
+            ;; 2.5 as f64 bits is 0x4004000000000000; check the top 32 bits.
+            (call $log (i32.wrap_i64 (i64.shr_u (call $call (i32.const 0) (i32.const 1) (i32.const 64) (i32.const 0)) (i64.const 32))))
+            (i32.const 0)))
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let out =
+            run_wasm_bytes_with_bridge(&wasm, SandboxOptions::default(), Some(bridge)).unwrap();
+        // 0x40040000 = 1074003968
+        assert_eq!(out.logs, vec![1074003968]);
+    }
+
+    #[test]
+    fn persistent_numeric_kv_survives_across_runs() {
+        let path = std::env::temp_dir().join("forge-zero-sandbox-num-kv-test.json");
+        let _ = std::fs::remove_file(&path);
+        std::env::set_var("FORGE_KV_PATH", &path);
+        let wat = r#"
+        (module
+          (import "host" "kv_put" (func $put (param i32 i32)))
+          (import "host" "kv_get" (func $get (param i32) (result i32)))
+          (func (export "main") (result i32)
+            (call $put (i32.const 3) (i32.const 99))
+            (call $get (i32.const 3))))
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let opts = SandboxOptions {
+            fuel: 1_000_000,
+            memory_mb: 16,
+            persistent_kv: true,
+        };
+        let out = run_wasm_bytes_with_bridge(&wasm, opts, None).unwrap();
+        assert_eq!(out.result, 99);
+        // A second run, like a second process, seeds from disk:
+        // this guest only reads, it never writes.
+        let get_only = r#"
+        (module
+          (import "host" "kv_get" (func $get (param i32) (result i32)))
+          (func (export "main") (result i32)
+            (call $get (i32.const 3))))
+        "#;
+        let wasm2 = wat::parse_str(get_only).unwrap();
+        let out2 = run_wasm_bytes_with_bridge(&wasm2, opts, None).unwrap();
+        assert_eq!(out2.result, 99);
+        assert_eq!(out2.kv.get(&3), Some(&99));
+        std::env::remove_var("FORGE_KV_PATH");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

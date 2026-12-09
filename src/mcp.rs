@@ -2,7 +2,8 @@
 //!
 //! Handles `initialize`, `tools/list`, `tools/call`.
 //! Tools: forge_run, forge_profile, forge_optimize, forge_bench,
-//! forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list.
+//! forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list,
+//! forge_kv_get_num, forge_kv_set_num (10 tools total).
 //! Every tool returns real data from the sandbox / profiler /
 //! optimizer / KV store, not canned strings.
 //!
@@ -85,7 +86,9 @@ fn tools_list() -> Vec<Value> {
         json!({"name":"forge_list_functions","description":"List the ForgeLang functions available in the current program.","inputSchema":{"type":"object","properties":{}}}),
         json!({"name":"forge_kv_get","description":"Get a value from the persistent string KV store (.forge/kv.json, or $FORGE_KV_PATH).","inputSchema":{"type":"object","properties":{"key":{"type":"string"}}}}),
         json!({"name":"forge_kv_set","description":"Set a value in the persistent string KV store (.forge/kv.json, or $FORGE_KV_PATH).","inputSchema":{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string"}}}}),
-        json!({"name":"forge_kv_list","description":"List all pairs in the persistent string KV store.","inputSchema":{"type":"object","properties":{}}}),
+        json!({"name":"forge_kv_list","description":"List all pairs in the persistent KV store (strings and numbers).","inputSchema":{"type":"object","properties":{}}}),
+        json!({"name":"forge_kv_get_num","description":"Get a numeric value from the persistent KV store by i32 key.","inputSchema":{"type":"object","properties":{"key":{"type":"integer"}}}}),
+        json!({"name":"forge_kv_set_num","description":"Set a numeric value in the persistent KV store by i32 key.","inputSchema":{"type":"object","properties":{"key":{"type":"integer"},"value":{"type":"integer"}}}}),
     ]
 }
 
@@ -101,7 +104,19 @@ pub fn call_tool(app: &mut ForgeApp, name: &str, args: &Value) -> Result<Value, 
                 .and_then(|f| f.as_u64())
                 .unwrap_or(1_000_000);
             let mem = args.get("memory_mb").and_then(|f| f.as_u64()).unwrap_or(16) as usize;
-            let out = sandbox::run_wasm_file(file, fuel, mem)?;
+            // Wire the ForgeLang bridge in, same as `forge run`: a
+            // guest importing `host.forge_call` can call ForgeLang
+            // functions through this app's registry.
+            let bridge = app.bridge_fn();
+            let out = sandbox::run_wasm_file_with_bridge(
+                file,
+                sandbox::SandboxOptions {
+                    fuel,
+                    memory_mb: mem,
+                    persistent_kv: false,
+                },
+                Some(bridge),
+            )?;
             Ok(json!({
                 "result": out.result, "str_result": out.str_result, "export": out.export,
                 "boot_ms": out.boot_ms, "fuel_used": out.fuel_used, "fuel_limit": out.fuel_limit,
@@ -178,7 +193,38 @@ pub fn call_tool(app: &mut ForgeApp, name: &str, args: &Value) -> Result<Value, 
                 .iter()
                 .map(|(k, v)| json!({"key": k, "value": v}))
                 .collect();
-            Ok(json!({"pairs": pairs, "stored_in": store.path().to_string_lossy()}))
+            let num_pairs: Vec<Value> = store
+                .list_num()
+                .iter()
+                .map(|(k, v)| json!({"key": k, "value": v}))
+                .collect();
+            Ok(
+                json!({"pairs": pairs, "num_pairs": num_pairs, "stored_in": store.path().to_string_lossy()}),
+            )
+        }
+        "forge_kv_get_num" => {
+            let key = args
+                .get("key")
+                .and_then(|x| x.as_i64())
+                .ok_or("forge_kv_get_num requires integer 'key'")? as i32;
+            let store = crate::kv::KvStore::open()?;
+            match store.get_num(key) {
+                Some(v) => Ok(json!({"key": key, "value": v, "found": true})),
+                None => Ok(json!({"key": key, "value": null, "found": false})),
+            }
+        }
+        "forge_kv_set_num" => {
+            let key = args
+                .get("key")
+                .and_then(|x| x.as_i64())
+                .ok_or("forge_kv_set_num requires integer 'key'")? as i32;
+            let value = args
+                .get("value")
+                .and_then(|x| x.as_i64())
+                .ok_or("forge_kv_set_num requires integer 'value'")? as i32;
+            let mut store = crate::kv::KvStore::open()?;
+            store.set_num(key, value)?;
+            Ok(json!({"key": key, "value": value, "stored_in": store.path().to_string_lossy()}))
         }
         _ => Err(format!("unknown tool: {name}")),
     }

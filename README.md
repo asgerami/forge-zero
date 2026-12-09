@@ -8,7 +8,7 @@ Run untrusted agent code in a sandbox that boots in milliseconds, find the hot f
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh | sh
-forge --version   # forge 0.3.0
+forge --version   # forge 0.4.0
 forge demo
 ```
 
@@ -54,12 +54,14 @@ Other commands:
 ./target/release/forge --help
 ./target/release/forge run examples/hello.wat
 ./target/release/forge run examples/hello_str.wat      # string guest, see below
+./target/release/forge run examples/bridge.wat         # guest calls fib/sum/gcd via the ForgeLang bridge (v0.4)
 ./target/release/forge run examples/loop_bomb.wat --fuel 10000   # killed by fuel
 ./target/release/forge profile
 ./target/release/forge optimize --fn fib
 ./target/release/forge optimize --fn sum
 ./target/release/forge bench                            # now 3 columns: interpreted / optimized / hand-written Rust
 ./target/release/forge kv set hello world && ./target/release/forge kv get hello && ./target/release/forge kv list
+./target/release/forge kv set-num 3 99 && ./target/release/forge kv get-num 3   # persistent numeric KV (v0.4)
 ./target/release/forge watch examples/fib.forge --once  # profile + auto-optimize once
 ./target/release/forge watch examples/fib.forge         # keep watching (poll 500 ms, Ctrl-C to stop)
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | ./target/release/forge serve
@@ -80,16 +82,19 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | ./t
 ## Architecture
 
 ```
-forge (single binary, Rust, v0.3.0)
+forge (single binary, Rust, v0.4.0)
 ├── src/sandbox.rs   WASM microkernel: wasmi, wat parsing, fuel,
 │                    16 MiB memory limit (StoreLimits), host allow-list.
 │                    Numeric KV (host.log / kv_get / kv_put) plus
 │                    string KV and string I/O (host.log_str /
-│                    kv_put_str / kv_get_str, main_str return).
-│                    No fs, no network, no env.
-├── src/kv.rs        Persistent string KV: `.forge/kv.json` in the
-│                    CWD (or $FORGE_KV_PATH). Plain JSON object,
+│                    kv_put_str / kv_get_str, main_str return),
+│                    plus the ForgeLang bridge host.forge_call
+│                    (v0.4, see below). No fs, no network, no env.
+├── src/kv.rs        Persistent KV: `.forge/kv.json` in the
+│                    CWD (or $FORGE_KV_PATH). Plain JSON object
+│                    with `strings` and `numbers` sections,
 │                    keys sorted, atomic-ish save (temp + rename).
+│                    Old flat string-only files migrate on load.
 ├── src/watch.rs     `forge watch`: poll a .forge file's mtime every
 │                    500 ms, profile it, auto-optimize the hottest
 │                    function over a 1 ms threshold, re-run it.
@@ -106,16 +111,27 @@ forge (single binary, Rust, v0.3.0)
 │                    (Mutex<HashMap<String, OptimizedImpl>>). Proof:
 │                    >=1000 deterministic inputs (seeded xorshift +
 │                    edges) + large spot checks, exact Value
-│                    equality (floats are deterministic here).
-│                    Any mismatch => no swap, exit 2. FFI entry
-│                    points return Int/Float; string/array inputs
-│                    are passed as (ptr, len).
+│                    equality (floats are deterministic here), plus
+│                    a second independent oracle for fib/sum/
+│                    is_prime (v0.4). Inputs the interpreter
+│                    rejects (e.g. division by zero) are skipped
+│                    and counted, never passed to the compiled
+│                    function. Any mismatch => no swap, exit 2.
+│                    FFI entry points return Int/Float;
+│                    string/array inputs are passed as (ptr, len).
+│                    Each compile gets its own work dir under
+│                    `.forge/opt/` (disk, not /tmp); the cdylib
+│                    is stripped (~0.3 MB) and stale dirs older
+│                    than 1 hour are pruned.
 ├── src/app.rs       Shared ForgeApp for CLI + MCP (one registry,
 │                    so an optimize in one MCP call affects the next).
+│                    `bridge_fn()` builds the host.forge_call
+│                    dispatcher (registry first, interpreter fallback).
 ├── src/mcp.rs       JSON-RPC 2.0 over stdio: initialize, tools/list,
-│                    tools/call. Tools: forge_run, forge_profile,
+│                    tools/call. 10 tools: forge_run, forge_profile,
 │                    forge_optimize, forge_bench, forge_list_functions,
-│                    forge_kv_get, forge_kv_set, forge_kv_list.
+│                    forge_kv_get, forge_kv_set, forge_kv_list,
+│                    forge_kv_get_num, forge_kv_set_num.
 └── src/main.rs      clap CLI: run, bench, profile, optimize, demo,
                      serve, kv, watch.
 ```
@@ -169,6 +185,7 @@ below). Only these host imports exist:
 (import "host" "log_str"    (func (param i32 i32)))
 (import "host" "kv_put_str" (func (param i32 i32 i32 i32)))
 (import "host" "kv_get_str" (func (param i32 i32 i32 i32) (result i32)))
+(import "host" "forge_call" (func (param i32 i32 i32 i32) (result i64)))
 ```
 
 Numeric KV keys are i32, namespaced per guest (fresh HashMap per
@@ -192,29 +209,80 @@ packing `(len << 32) | ptr`. The host reads
 written, `-1` if the key is missing, `-2` if the output buffer is
 too small. `host.log_str(ptr, len)` appends to `logs_str`.
 
-### Persistent KV (v0.2)
+### Persistent KV (v0.2 strings, v0.4 numbers)
 
-String KV can outlive the process:
+String and numeric KV can outlive the process:
 
 ```bash
 forge kv set hello world
 forge kv get hello        # prints "world", exit 1 + "key not found" if missing
-forge kv list             # "hello = world", sorted, with a count line
+forge kv set-num 3 99
+forge kv get-num 3        # prints "99", exit 1 + "key not found" if missing
+forge kv list             # "hello = world" and "3 = 99", sorted, with a count line
 ```
 
 Storage is `.forge/kv.json` in the current working directory (a
-plain JSON object, keys sorted), or `$FORGE_KV_PATH` if set (tests
-use that for hermeticity). `.forge/` is gitignored. A guest's
-string KV uses the same store when persistent mode is on:
+plain JSON object with two sections, `{"numbers": {"3": 99},
+"strings": {"hello": "world"}}`, keys sorted), or `$FORGE_KV_PATH`
+if set (tests use that for hermeticity). `.forge/` is gitignored.
+Files written by v0.2/v0.3 (a flat `{"key": "value"}` object of
+strings only) load as the strings section and are rewritten in
+the new format on the next save; a file that is neither format
+is an error, not silently emptied. A guest's KV uses the same
+store when persistent mode is on:
 
 ```bash
 forge run examples/hello_str.wat --persistent-kv   # or FORGE_PERSISTENT_KV=1
 ```
 
 The store is loaded at guest start and flushed back when the guest
-finishes cleanly. Numeric KV stays in-memory even in persistent
-mode. By default (`forge run` without the flag) all sandbox KV is
+finishes cleanly — both the string and the numeric KV (v0.4; in
+v0.2/v0.3 the numeric KV stayed in-memory even in persistent
+mode). By default (`forge run` without the flag) all sandbox KV is
 in-memory and per-guest, so tests stay hermetic.
+
+### WASM → ForgeLang bridge (v0.4)
+
+A guest can call a ForgeLang function as a host function, through
+the compiled version if that function was hot-swapped, otherwise
+through the interpreter. Every `forge run` (and `forge_run` over
+MCP, and `forge demo` section 6) wires the bridge in; a guest
+that does not import it is unaffected.
+
+```wat
+(import "host" "forge_call" (func $call (param i32 i32 i32 i32) (result i64)))
+;;  name_ptr, name_len, args_ptr, args_count
+```
+
+Protocol:
+
+- **Name**: a UTF-8 string in guest memory, `(name_ptr, name_len)`,
+  max 1 MiB like other host strings.
+- **Args**: `args_count` little-endian i64 values in guest memory
+  at `args_ptr` (8 bytes each, max 1024 args). Only int args in
+  v0.4 — no string/array args through the bridge.
+- **Return**: the i64 result, or the bit pattern of an f64 result
+  (`f64::to_bits` as i64) — the guest knows which from the function
+  it called. A function returning a string or an array has no
+  numeric result.
+- **Failure**: `i64::MIN` (-9223372036854775808) and an error line
+  in the host's `logs_str` — unknown function, wrong arg count,
+  non-numeric result, or no bridge registered. The guest can check
+  for the sentinel, or just log the result and read the host log.
+
+Example — `examples/bridge.wat` calls `fib(10)`, `sum(100)`,
+`gcd(1071, 462)` and logs the results:
+
+```bash
+forge run examples/bridge.wat
+# result: 0, logs: [55, 5050, 21]
+```
+
+`forge demo` section 6 optimizes `fib` first, then runs the
+bridge guest, so its `fib(10)` goes through the compiled version;
+the result is the same either way, which is the point of the
+proof. The test suite covers the bridge with a stub dispatcher
+(interpreted and optimized paths) and end-to-end via the CLI.
 
 ### `forge watch` (v0.2)
 
@@ -241,6 +309,27 @@ Ctrl-C stops the loop (default SIGINT handling).
 - If any input differs, `optimize` prints the mismatches, does not
   swap, and exits with code 2. The test suite includes a case where
   a deliberately broken candidate (`x*2+1` vs `x*2`) is rejected.
+- v0.4 second oracle: for `fib`, `sum`, and `is_prime`, the compiled
+  version must also match a second, independent implementation —
+  a small iterative Rust reference written by hand in the
+  optimizer, sharing no code with the interpreter or the generated
+  Rust. Other functions have no oracle and are proven against the
+  interpreter only. This is a step toward property-based proof,
+  not the whole thing: the inputs are still the same deterministic
+  set, only the checker is now two independent implementations.
+- v0.4 proof domain: inputs where the interpreter errors (for
+  example `is_prime_from(n, 0)`, division by zero) are skipped
+  before the compiled function is called, and counted as
+  `skipped` in the report. The compiled code is plain Rust behind
+  an `extern "C"` entry point, so calling it on such an input
+  would panic and abort the process instead of returning an
+  error. `forge optimize` prints the skipped count, so the proof
+  domain is explicit. `call_native` also rejects a wrong arg
+  count with an error instead of indexing out of bounds.
+- v0.4 proof/benchmark stack: the proof loop and the interpreter
+  benchmark run on a 64 MiB stack thread (same helper as
+  profiling), because `is_prime_from` recurses ~90–324 frames
+  deep and overflowed the 2 MiB debug test-thread stack.
 - Speedup is measured as per-call wall time: interpreter (3 reps
   for fib(25), 20 for the others) vs compiled cdylib (1000 reps).
   The interpreter is deliberately slow, so the speedup is real but
@@ -262,13 +351,15 @@ Ctrl-C stops the loop (default SIGINT handling).
 ## Benchmarks
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the full real output from this
-machine. Summary from the final v0.3.0 `forge demo` run, 2026-12-09:
-binary 5.7 MB, sandbox boot 0.32 ms.
-fib(25): 227 ms interpreted -> 372 us optimized -> 406 us
-hand-written Rust, 611x, opt/hand 0.92x, proof 1008 inputs,
-0 mismatches, swapped. float_sum(1000): 693 us -> 2.1 us, 326x,
-opt/hand 1.33x. str_len: 3.7x, arr_total: 1.2x (both
-sub-microsecond, see the noise caveat in BENCHMARKS.md).
+machine. Summary from the final v0.4.0 `forge demo` run, 2026-12-09:
+binary 3,505,368 bytes (3.5 MB, down from 5,944,600 in v0.3.0 via
+strip + fat LTO), sandbox boot 0.17 ms.
+fib(25): 198 ms interpreted -> 411 us optimized -> 410 us
+hand-written Rust, 483x, opt/hand 1.00x, proof 1008 inputs,
+0 mismatches, swapped. float_sum(1000): 665 us -> 1.8 us, 367x,
+opt/hand 1.11x. Bridge guest logs [55, 5050, 21] (fib(10),
+sum(100), gcd(1071,462)). is_prime_from: proof tested=1030,
+skipped=6, swapped, 431x.
 Speedup is interpreter-vs-compiled-Rust (the interpreter is deliberately
 slow); see BENCHMARKS.md for the caveat.
 
@@ -280,60 +371,17 @@ guests, how to profile/optimize, string I/O, persistent KV, and
 outside the sandbox, never swap without proof, never widen the host
 allow-list for a guest.
 
-## Limitations (v0.2, stated plainly)
-
-- Numeric KV keys are i32 and in-memory only; string KV is
-  persistent (see above), numeric KV is not.
-- Optimizer supports functions of arity 1–4, with Int/Float
-  returns only. A function returning a String or an array cannot
-  be hot-swapped (no C-ABI entry point); the optimizer reports
-  that instead of swapping it.
-- ForgeLang (v0.3) has floats, strings, and arrays, but no
-  structs, no closures, no float `%`, and no string/array returns
-  from optimized functions.
-- Proof inputs are mostly small (see above); large inputs are spot
-  checks, not exhaustive. Float proof uses exact `==` equality,
-  which is correct for the deterministic float computations here
-  (integer-valued sums, quarters, means of .5 fractions) — a
-  function computing e.g. 0.1 + 0.2 in a way that differs in the
-  last bit between interpreter and Rust would be rejected, and
-  that is the safe side.
-- Sub-microsecond functions (float_mean, str_len, arr_total,
-  arr_mean) show opt/hand of 5–30x in `forge bench`, but that is
-  registry Mutex + FFI + buffer-copy overhead and timer noise at
-  <1 us, not generated code being slow. fib (~350 us) and
-  float_sum (~2 us) are the reliable opt/hand comparisons.
-- `rustc` must be on PATH at optimize time: Forge shells out to
-  `rustc -O --crate-type cdylib` to compile the generated Rust.
-  That is a deliberate, documented dependency, not a hidden one.
-- WASM guests return one i32, or one string via `main_str`. No
-  multi-value returns, no guest-to-guest calls.
-- The sandbox is a single-guest, single-process sandbox. No
-  multi-tenant scheduling.
-- `forge watch` polls mtime every 500 ms (no inotify/notify dep);
-  changes faster than that are coalesced into one cycle.
-- v0.3 stack fix: `is_prime` is now iterative (a `while` loop
-  instead of the recursive `is_prime_from`), so
-  `is_prime(104729)` is back in the default profile set and in
-  the proof spot checks. The recursive helper is still in the
-  program, and profiling runs on a 64 MiB stack thread, so deep
-  recursion no longer overflows debug test threads either.
-- Binary size and boot time are measured in BENCHMARKS.md; the
-  sandbox boot itself is a fraction of a millisecond, the *process*
-  start is dominated by the binary loading wasmi.
-- v0.1's integration tests silently skipped: `forge_bin()` guessed
-  the binary path from `current_exe`, which was wrong in this
-  toolchain layout. Fixed in v0.2 with `CARGO_BIN_EXE_forge`,
-  and the skip guards were removed so a missing binary fails
-  loudly instead of passing vacuously.
-
 ## Roadmap
 
 - ~~Arity N optimizer + float support in ForgeLang~~ — done in v0.3.
-- Persistent numeric KV (same store as string KV).
-- WASM guest → ForgeLang bridge: let a guest call an optimized
-  ForgeLang function as a host function.
+- ~~Persistent numeric KV (same store as string KV)~~ — done in v0.4.
+- ~~WASM guest → ForgeLang bridge: let a guest call an optimized
+  ForgeLang function as a host function~~ — done in v0.4.
+- ~~Smaller binary (strip, LTO)~~ — done in v0.4 (see BENCHMARKS.md).
+- ~~Second proof oracle for fib/sum/is_prime~~ — done in v0.4
+  (independent iterative Rust reference; not full property-based
+  testing — the inputs are still the same deterministic set).
 - Formal-ish proof: property-based inputs + a second, independent
   interpreter as a cross-check, not just one interpreter vs Rust.
-- Smaller binary (strip, LTO, fewer deps); watch via inotify
-  instead of polling, if a light dependency justifies it.
+- Watch via inotify instead of polling, if a light dependency
+  justifies it.

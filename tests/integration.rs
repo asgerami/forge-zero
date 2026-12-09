@@ -64,6 +64,107 @@ fn kv_persists_across_cli_invocations() {
 }
 
 #[test]
+fn numeric_kv_persists_across_cli_invocations() {
+    let bin = forge_bin();
+    assert!(bin.exists(), "forge binary missing at {}", bin.display());
+    let kv_path = std::env::temp_dir().join("forge-zero-integration-num-kv.json");
+    let _ = std::fs::remove_file(&kv_path);
+    let set = Command::new(&bin)
+        .env("FORGE_KV_PATH", &kv_path)
+        .args(["kv", "set-num", "3", "99"])
+        .output()
+        .unwrap();
+    assert!(
+        set.status.success(),
+        "kv set-num failed: {:?}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    // A second process invocation sees the value: persistence works.
+    let get = Command::new(&bin)
+        .env("FORGE_KV_PATH", &kv_path)
+        .args(["kv", "get-num", "3"])
+        .output()
+        .unwrap();
+    assert!(get.status.success());
+    assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), "99");
+    let missing = Command::new(&bin)
+        .env("FORGE_KV_PATH", &kv_path)
+        .args(["kv", "get-num", "4"])
+        .output()
+        .unwrap();
+    assert!(
+        !missing.status.success(),
+        "missing numeric key should exit 1"
+    );
+    let list = Command::new(&bin)
+        .env("FORGE_KV_PATH", &kv_path)
+        .args(["kv", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&list.stdout).contains("3 = 99"),
+        "list: {}",
+        String::from_utf8_lossy(&list.stdout)
+    );
+    // String and numeric KV share one file: the string set earlier
+    // in this file's sibling test used a different path, so here
+    // set a string too and check both survive together.
+    let set2 = Command::new(&bin)
+        .env("FORGE_KV_PATH", &kv_path)
+        .args(["kv", "set", "hello", "world"])
+        .output()
+        .unwrap();
+    assert!(set2.status.success());
+    let get2 = Command::new(&bin)
+        .env("FORGE_KV_PATH", &kv_path)
+        .args(["kv", "get-num", "3"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&get2.stdout).trim(), "99");
+    let _ = std::fs::remove_file(&kv_path);
+}
+
+#[test]
+fn bridge_guest_calls_forge_functions_via_cli() {
+    let bin = forge_bin();
+    assert!(bin.exists(), "forge binary missing at {}", bin.display());
+    let out = Command::new(&bin)
+        .args(["run", "examples/bridge.wat"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "run bridge.wat failed: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    // fib(10)=55, sum(100)=5050, gcd(1071,462)=21
+    assert!(s.contains("logs: [55, 5050, 21]"), "output: {s}");
+}
+
+#[test]
+fn release_binary_stays_under_6mb() {
+    // The release binary is the shipped artifact. It only exists
+    // if a release build has been done in this checkout; skip (do
+    // not fail) when it has not, so `cargo test` stays green on a
+    // fresh checkout without a release build.
+    let release = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("release")
+        .join("forge");
+    if !release.exists() {
+        eprintln!("release binary not built, skipping size check");
+        return;
+    }
+    let size = std::fs::metadata(&release).unwrap().len();
+    assert!(
+        size < 6 * 1024 * 1024,
+        "release binary is {size} bytes, over the 6 MiB budget"
+    );
+}
+
+#[test]
 fn hello_str_guest_returns_string() {
     let bin = forge_bin();
     assert!(bin.exists(), "forge binary missing at {}", bin.display());

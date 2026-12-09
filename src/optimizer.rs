@@ -480,8 +480,73 @@ where
 
 // ---------------------------------------------------------------- Compile + load
 
+/// Base directory for optimizer work dirs: `.forge/opt/` under
+/// the current directory (disk-backed, gitignored), falling back
+/// to the system temp dir when the CWD is not writable. `/tmp`
+/// here is a 512 MB tmpfs, and each compiled cdylib is ~4 MB, so
+/// a test suite doing dozens of compiles filled it and later
+/// compiles failed with "No space left on device".
+fn opt_base_dir() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir() {
+        let disk = cwd.join(".forge").join("opt");
+        if std::fs::create_dir_all(&disk).is_ok() {
+            return disk;
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// Remove optimizer work dirs older than 1 hour. Best effort;
+/// errors are ignored (another process may be using one, or the
+/// directory may already be gone). One hour is safe: no single
+/// compile takes anywhere near that long, and a directory that
+/// old belongs to a process that has long since loaded its cdylib
+/// (or died). A test suite doing dozens of compiles leaves ~0.3 MB
+/// per compile (stripped cdylib + source), so without pruning the
+/// `.forge/opt/` cache grows by tens of MB per suite run.
+fn prune_stale_opt_dirs(base: &Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("forge-zero-opt-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if let Ok(age) = now.duration_since(modified) {
+            if age.as_secs() > 60 * 60 {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+/// A fresh, per-invocation work directory for one compile.
+///
+/// Previously every compile shared one directory, so two
+/// concurrent `forge optimize` calls for the same function (or
+/// two tests) overwrote each other's `.rs` / `.so` and rustc's
+/// incremental object files mid-link, failing the link with a
+/// missing `.rcgu.o`. Each call now gets its own directory
+/// (`forge-zero-opt-<pid>-<counter>`); the directory is kept
+/// after success because the loaded cdylib refers to it, and
+/// stale ones are pruned by `prune_stale_opt_dirs` (1 hour).
 pub fn opt_dir() -> PathBuf {
-    std::env::temp_dir().join("forge-zero-opt")
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let base = opt_base_dir();
+    prune_stale_opt_dirs(&base);
+    base.join(format!("forge-zero-opt-{}-{n}", std::process::id()))
 }
 
 pub fn compile_rust_to_cdylib(source: &str, fn_name: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -491,9 +556,17 @@ pub fn compile_rust_to_cdylib(source: &str, fn_name: &str) -> Result<(PathBuf, P
     let lib_path = dir.join(format!("lib{fn_name}.so"));
     std::fs::write(&src_path, source).map_err(|e| format!("write {src_path:?}: {e}"))?;
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    // -C strip=symbols: the cdylib shrinks from ~4.5 MB to ~0.3 MB
+    // (measured on fib) because the symbol table is dropped. The
+    // dynamic symbols dlsym needs are kept, so loading still works.
+    // That matters because every optimize keeps its work dir under
+    // `.forge/opt/`; an unstripped .so per compile is 4.5 MB of
+    // accumulation per call.
     let out = Command::new(rustc)
         .args([
             "-O",
+            "-C",
+            "strip=symbols",
             "--crate-type",
             "cdylib",
             "--crate-name",
@@ -625,6 +698,10 @@ pub unsafe fn load_cdylib(
 pub struct OptimizeReport {
     pub function: String,
     pub tested: usize,
+    /// Inputs the interpreter rejected (e.g. division by zero),
+    /// skipped before the compiled function was called. See the
+    /// proof loop in `prove_and_swap`.
+    pub skipped: usize,
     pub large_tested: usize,
     pub mismatches: usize,
     pub mismatch_examples: Vec<(Vec<Value>, Value, Value)>,
@@ -642,6 +719,7 @@ pub fn bench_arg_for(name: &str) -> Vec<Value> {
         "fib" => vec![Value::Int(25)],
         "sum" => vec![Value::Int(10000)],
         "is_prime" => vec![Value::Int(7919)],
+        "is_prime_from" => vec![Value::Int(7919), Value::Int(2)],
         "gcd" => vec![Value::Int(1071), Value::Int(462)],
         "float_sum" => vec![Value::Int(1000)],
         "float_mean" => vec![
@@ -727,6 +805,32 @@ fn call_native(opt: &OptimizedImpl, args: &[Value]) -> Result<Value, String> {
     let mut strs: Vec<(*const u8, usize)> = Vec::new();
     let mut arr_i: Vec<(*const i64, usize)> = Vec::new();
     let mut arr_f: Vec<(*const f64, usize)> = Vec::new();
+    // Guard the arg count before the unsafe dispatch below: the
+    // old code indexed `ints[1]` etc. directly, so calling a
+    // 2-arg function with 1 arg panicked (found by the
+    // is_prime_from proof test — `bench_arg_for` had no arm for
+    // it and fell through to a single-arg default). A wrong count
+    // is now an Err, never a panic.
+    let (want_ints, want_strs, want_arrs) = match &opt.func {
+        NativeFn::I1(_) | NativeFn::F1(_) => (1, 0, 0),
+        NativeFn::I2(_) | NativeFn::F2(_) => (2, 0, 0),
+        NativeFn::I3(_) | NativeFn::F3(_) => (3, 0, 0),
+        NativeFn::I4(_) | NativeFn::F4(_) => (4, 0, 0),
+        NativeFn::S1(_) => (0, 1, 0),
+        NativeFn::S2(_) => (0, 2, 0),
+        NativeFn::AI1(_) | NativeFn::AIF1(_) | NativeFn::AF1(_) => (0, 0, 1),
+    };
+    let got_ints = args
+        .iter()
+        .filter(|a| matches!(a, Value::Int(_) | Value::Float(_)))
+        .count();
+    let got_strs = args.iter().filter(|a| matches!(a, Value::Str(_))).count();
+    let got_arrs = args.iter().filter(|a| matches!(a, Value::Arr(_))).count();
+    if got_ints != want_ints || got_strs != want_strs || got_arrs != want_arrs {
+        return Err(format!(
+            "call_native: wrong arg count (got {got_ints} ints, {got_strs} strs, {got_arrs} arrays; want {want_ints}, {want_strs}, {want_arrs})"
+        ));
+    }
     for a in args {
         match a {
             Value::Int(n) => ints.push(*n),
@@ -764,6 +868,57 @@ fn call_native(opt: &OptimizedImpl, args: &[Value]) -> Result<Value, String> {
     }
 }
 
+/// Second proof oracle (v0.4): a small, independent, iterative
+/// Rust implementation of fib / sum / is_prime. It shares no code
+/// with the ForgeLang interpreter and none with the generated Rust
+/// — it is a third implementation of the same algorithm, written
+/// by hand here. `prove_and_swap` requires the compiled version to
+/// match BOTH the interpreter AND this oracle on the proof inputs
+/// for these three functions. Other functions have no oracle and
+/// are proven against the interpreter only; that is stated, not
+/// hidden. This is a step toward property-based proof, not the
+/// whole thing: the inputs are still the same deterministic set,
+/// only the checker is now two independent implementations.
+pub fn oracle_value(name: &str, args: &[Value]) -> Option<Value> {
+    match (name, args) {
+        ("fib", [Value::Int(n)]) => {
+            if *n < 0 {
+                return None;
+            }
+            let (mut a, mut b) = (0i64, 1i64);
+            for _ in 0..*n {
+                let t = a.wrapping_add(b);
+                a = b;
+                b = t;
+            }
+            Some(Value::Int(a))
+        }
+        ("sum", [Value::Int(n)]) => {
+            let mut s = 0i64;
+            let mut i = 1i64;
+            while i <= *n {
+                s = s.wrapping_add(i);
+                i += 1;
+            }
+            Some(Value::Int(s))
+        }
+        ("is_prime", [Value::Int(n)]) => {
+            if *n < 2 {
+                return Some(Value::Int(0));
+            }
+            let mut d = 2i64;
+            while d * d <= *n {
+                if n % d == 0 {
+                    return Some(Value::Int(0));
+                }
+                d += 1;
+            }
+            Some(Value::Int(1))
+        }
+        _ => None,
+    }
+}
+
 pub fn prove_and_swap(
     registry: &Registry,
     program: &Program,
@@ -784,54 +939,134 @@ pub fn prove_and_swap(
     let mut opt = unsafe { load_cdylib(&lib_path, &def)? };
     opt.rust_source = source;
 
-    // --- proof: interpreter vs compiled, on >=1000 inputs ---
-    let inputs = proof_inputs_value(fn_name, arity);
-    let large = large_inputs(fn_name);
-    let mut mismatches: Vec<(Vec<Value>, Value, Value)> = Vec::new();
-    let mut tested = 0usize;
-    {
-        let mut interp = Interp::new(program);
-        for inp in inputs.iter().chain(large.iter()) {
-            let expected = interp.call_value(fn_name, inp);
-            let got = call_native(&opt, inp);
-            match (expected, got) {
-                (Ok(a), Ok(b)) if a.exact_eq(&b) => {}
-                (Ok(a), Ok(b)) => mismatches.push((inp.clone(), a, b)),
-                (Err(_), Err(_)) => {}
-                (Ok(a), Err(_)) => mismatches.push((inp.clone(), a, Value::Int(i64::MIN))),
-                (Err(_), Ok(b)) => mismatches.push((inp.clone(), Value::Int(i64::MIN), b)),
+    // --- proof + benchmark, on a 64 MiB stack thread ---
+    // The interpreter recurses: is_prime_from on a large prime
+    // goes ~90-324 frames deep, and each frame is large, so the
+    // proof loop and the interpreter benchmark overflow the 2 MiB
+    // stack of debug test threads (found by the is_prime_from
+    // proof test). Everything that touches the interpreter here
+    // runs inside `run_big_stack`, the same helper profiling
+    // uses. The compiled function is moved in with `opt` and
+    // returned, so the registry still gets it afterwards.
+    // One loop, two checkers. The interpreter result is computed
+    // first; inputs where the interpreter errors are SKIPPED, not
+    // passed to the compiled function at all. That matters because
+    // the compiled code is plain Rust called through extern "C":
+    // on an input like `is_prime_from(n, 0)` the interpreter
+    // returns Err("division by zero"), but the compiled `n % 0`
+    // panics — and a panic in an extern "C" function cannot
+    // unwind, so it aborts the whole process. (Found by
+    // `forge watch examples/fib.forge --once`, which optimizes
+    // `is_prime_from` and used to abort on the d=0 edge inputs.)
+    // Skipped inputs are counted in the report, so the proof
+    // domain is explicit: "tested" inputs are the ones the
+    // interpreter accepts. The same skip applies to the second
+    // oracle below: it only checks inputs the interpreter accepts.
+    let bench_arg = bench_arg_for(fn_name);
+    let large_len = large_inputs(fn_name).len();
+    let (tested, skipped, mismatches, oracle_mismatches, before_ns, after_ns, opt) =
+        crate::lang::run_big_stack({
+            let program = program.clone();
+            let fn_name = fn_name.to_string();
+            let bench_arg = bench_arg.clone();
+            let inputs = proof_inputs_value(fn_name.as_str(), arity);
+            let large = large_inputs(fn_name.as_str());
+            move || {
+                let mut mismatches: Vec<(Vec<Value>, Value, Value)> = Vec::new();
+                let mut oracle_mismatches: Vec<(Vec<Value>, Value, Value)> = Vec::new();
+                let mut tested = 0usize;
+                let mut skipped = 0usize;
+                {
+                    let mut interp = Interp::new(&program);
+                    for inp in inputs.iter().chain(large.iter()) {
+                        let expected = match interp.call_value(&fn_name, inp) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                skipped += 1;
+                                continue;
+                            }
+                        };
+                        tested += 1;
+                        let got = call_native(&opt, inp);
+                        match &got {
+                            Ok(g) if g.exact_eq(&expected) => {}
+                            Ok(g) => mismatches.push((inp.clone(), expected.clone(), g.clone())),
+                            Err(_) => {
+                                mismatches.push((inp.clone(), expected, Value::Int(i64::MIN)))
+                            }
+                        }
+                        // --- second oracle (v0.4): compiled vs the
+                        // independent iterative Rust implementation,
+                        // same inputs. Only fib/sum/is_prime have an
+                        // oracle; the others skip this check.
+                        if let Some(oracle) = oracle_value(&fn_name, inp) {
+                            match &got {
+                                Ok(g) if g.exact_eq(&oracle) => {}
+                                Ok(g) => oracle_mismatches.push((inp.clone(), oracle, g.clone())),
+                                Err(_) => oracle_mismatches.push((
+                                    inp.clone(),
+                                    oracle,
+                                    Value::Int(i64::MIN),
+                                )),
+                            }
+                        }
+                    }
+                }
+                // --- benchmark before/after on a real hot input ---
+                let (before_ns, _) = {
+                    let mut interp = Interp::new(&program);
+                    let reps = if fn_name == "fib" { 3 } else { 20 };
+                    time_calls(|| interp.call_value(&fn_name, &bench_arg), reps)
+                };
+                let (after_ns, _) = {
+                    let reps = 1000usize;
+                    time_calls(|| call_native(&opt, &bench_arg), reps)
+                };
+                (
+                    tested,
+                    skipped,
+                    mismatches,
+                    oracle_mismatches,
+                    before_ns,
+                    after_ns,
+                    opt,
+                )
             }
-            tested += 1;
-        }
-    }
+        });
     if !mismatches.is_empty() {
         return Ok(OptimizeReport {
             function: fn_name.to_string(),
             tested,
-            large_tested: large.len(),
+            skipped,
+            large_tested: large_len,
             mismatches: mismatches.len(),
             mismatch_examples: mismatches.into_iter().take(5).collect(),
             swapped: false,
             before_ns_per_call: 0,
             after_ns_per_call: 0,
             speedup: 0.0,
-            bench_arg: bench_arg_for(fn_name),
+            bench_arg,
             rust_source_path: src_path,
             lib_path,
         });
     }
-
-    // --- benchmark before/after on a real hot input ---
-    let bench_arg = bench_arg_for(fn_name);
-    let (before_ns, _) = {
-        let mut interp = Interp::new(program);
-        let reps = if fn_name == "fib" { 3 } else { 20 };
-        time_calls(|| interp.call_value(fn_name, &bench_arg), reps)
-    };
-    let (after_ns, _) = {
-        let reps = 1000usize;
-        time_calls(|| call_native(&opt, &bench_arg), reps)
-    };
+    if !oracle_mismatches.is_empty() {
+        return Ok(OptimizeReport {
+            function: fn_name.to_string(),
+            tested,
+            skipped,
+            large_tested: large_len,
+            mismatches: oracle_mismatches.len(),
+            mismatch_examples: oracle_mismatches.into_iter().take(5).collect(),
+            swapped: false,
+            before_ns_per_call: 0,
+            after_ns_per_call: 0,
+            speedup: 0.0,
+            bench_arg,
+            rust_source_path: src_path,
+            lib_path,
+        });
+    }
     let speedup = if after_ns == 0 {
         f64::INFINITY
     } else {
@@ -843,7 +1078,8 @@ pub fn prove_and_swap(
     Ok(OptimizeReport {
         function: fn_name.to_string(),
         tested,
-        large_tested: large.len(),
+        skipped,
+        large_tested: large_len,
         mismatches: 0,
         mismatch_examples: vec![],
         swapped: true,
@@ -873,6 +1109,60 @@ pub fn fmt_ns(ns: u128) -> String {
 mod tests {
     use super::*;
     use crate::lang::parse_program;
+
+    #[test]
+    fn oracle_matches_interpreter_on_proof_inputs() {
+        let prog = parse_program(crate::lang::DEFAULT_PROGRAM).unwrap();
+        let mut interp = Interp::new(&prog);
+        for name in ["fib", "sum", "is_prime"] {
+            let inputs = proof_inputs_value(name, 1);
+            for inp in inputs.iter().chain(large_inputs(name).iter()) {
+                let expected = interp.call_value(name, inp).unwrap();
+                let oracle = oracle_value(name, inp).unwrap();
+                assert_eq!(expected, oracle, "{name}({inp:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn oracle_values_are_correct() {
+        assert_eq!(oracle_value("fib", &[Value::Int(10)]), Some(Value::Int(55)));
+        assert_eq!(
+            oracle_value("sum", &[Value::Int(100)]),
+            Some(Value::Int(5050))
+        );
+        assert_eq!(
+            oracle_value("is_prime", &[Value::Int(7919)]),
+            Some(Value::Int(1))
+        );
+        assert_eq!(
+            oracle_value("is_prime", &[Value::Int(8)]),
+            Some(Value::Int(0))
+        );
+        assert_eq!(oracle_value("gcd", &[Value::Int(12), Value::Int(18)]), None);
+    }
+
+    #[test]
+    fn proof_skips_division_by_zero_instead_of_aborting() {
+        // is_prime_from(n, 0) makes the interpreter return
+        // Err("division by zero"). The old proof loop passed such
+        // inputs to the compiled function, whose `n % 0` panics
+        // inside extern "C" and aborts the process. The proof must
+        // skip those inputs and count them, and still swap.
+        let prog = parse_program(
+            "fn is_prime(n) = if n < 2 { 0 } else { is_prime_from(n, 2) }\nfn is_prime_from(n, d) = if d * d > n { 1 } else if n % d == 0 { 0 } else { is_prime_from(n, d + 1) }",
+        )
+        .unwrap();
+        let registry = Registry::new();
+        let rep = prove_and_swap(&registry, &prog, "is_prime_from").unwrap();
+        assert!(rep.swapped, "is_prime_from should swap");
+        assert!(
+            rep.skipped > 0,
+            "d=0 inputs should be skipped, got {}",
+            rep.skipped
+        );
+        assert_eq!(rep.mismatches, 0);
+    }
 
     #[test]
     fn proof_rejects_a_broken_candidate() {

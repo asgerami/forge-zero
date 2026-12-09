@@ -83,7 +83,11 @@ enum KvCommands {
     Set { key: String, value: String },
     /// Get a persistent string KV value (exit 1 if missing)
     Get { key: String },
-    /// List all persistent string KV pairs
+    /// Set a persistent numeric KV pair (i32 key and value)
+    SetNum { key: i32, value: i32 },
+    /// Get a persistent numeric KV value (exit 1 if missing)
+    GetNum { key: i32 },
+    /// List all persistent KV pairs (strings, then numbers)
     List,
 }
 
@@ -549,14 +553,41 @@ fn run_demo() {
     let rows = bench_all(&mut app);
     print_bench_table(&rows);
     println!();
-    println!("== 5. MCP + KV + watch (v0.3) ==");
+    println!("== 5. MCP + KV + watch (v0.4) ==");
     println!("Run `forge serve` and send JSON-RPC over stdio.");
-    println!("Tools: forge_run, forge_profile, forge_optimize, forge_bench, forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list");
+    println!("Tools: forge_run, forge_profile, forge_optimize, forge_bench, forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list, forge_kv_get_num, forge_kv_set_num");
     println!("Try: forge kv set hello world && forge kv get hello && forge kv list");
+    println!("Try: forge kv set-num 3 99 && forge kv get-num 3");
     println!("Try: forge watch examples/fib.forge --once");
     println!();
+    println!("== 6. WASM -> ForgeLang bridge (v0.4) ==");
+    if std::path::Path::new("examples/bridge.wat").exists() {
+        let bapp = ForgeApp::new();
+        match bapp.optimize("fib") {
+            Ok(rep) => println!(
+                "bridge: fib optimized, proof tested={} mismatches={} swapped={}",
+                rep.tested, rep.mismatches, rep.swapped
+            ),
+            Err(e) => println!("bridge: optimize fib failed: {e}"),
+        }
+        let bridge = bapp.bridge_fn();
+        match sandbox::run_wasm_file_with_bridge(
+            "examples/bridge.wat",
+            sandbox::SandboxOptions::default(),
+            Some(bridge),
+        ) {
+            Ok(out) => println!(
+                "bridge guest: result={} logs={:?} logs_str={:?} (fib(10)=55, sum(100)=5050, gcd(1071,462)=21)",
+                out.result, out.logs, out.logs_str
+            ),
+            Err(e) => println!("bridge guest failed: {e}"),
+        }
+    } else {
+        println!("bridge: examples/bridge.wat not found, skipping");
+    }
+    println!();
     println!(
-        "Demo done. Try: forge run examples/hello_str.wat | forge bench | forge optimize --fn sum"
+        "Demo done. Try: forge run examples/bridge.wat | forge bench | forge optimize --fn sum"
     );
     let _ = std::io::stdout().flush();
 }
@@ -582,7 +613,13 @@ fn main() {
                 memory_mb: memory,
                 persistent_kv: persistent,
             };
-            match sandbox::run_wasm_file_with_options(&file, opts) {
+            // Every `forge run` wires the ForgeLang bridge in, so a
+            // guest importing `host.forge_call` can call ForgeLang
+            // functions (interpreted, or compiled if hot-swapped).
+            // Guests that do not import it are unaffected.
+            let bridge_app = ForgeApp::new();
+            let bridge = bridge_app.bridge_fn();
+            match sandbox::run_wasm_file_with_bridge(&file, opts, Some(bridge)) {
                 Ok(out) => {
                     println!("result: {}", out.result);
                     if let Some(s) = &out.str_result {
@@ -608,6 +645,34 @@ fn main() {
             }
         }
         Some(Commands::Kv { command }) => match command {
+            KvCommands::SetNum { key, value } => match kv::KvStore::open() {
+                Ok(mut store) => match store.set_num(key, value) {
+                    Ok(()) => {
+                        println!("set {key} = {value} (stored in {})", store.path().display())
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            },
+            KvCommands::GetNum { key } => match kv::KvStore::open() {
+                Ok(store) => match store.get_num(key) {
+                    Some(v) => println!("{v}"),
+                    None => {
+                        eprintln!("key not found: {key}");
+                        std::process::exit(1);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            },
             KvCommands::Set { key, value } => match kv::KvStore::open() {
                 Ok(mut store) => match store.set(&key, &value) {
                     Ok(()) => println!(
@@ -644,12 +709,16 @@ fn main() {
                     for (k, v) in store.list() {
                         println!("{k} = {v}");
                     }
+                    for (k, v) in store.list_num() {
+                        println!("{k} = {v}");
+                    }
                     if store.is_empty() {
                         println!("(empty, stored in {})", store.path().display());
                     } else {
                         println!(
-                            "({} pairs, stored in {})",
+                            "({} string pairs, {} numeric pairs, stored in {})",
                             store.len(),
+                            store.len_num(),
                             store.path().display()
                         );
                     }
@@ -711,8 +780,8 @@ fn main() {
                 Ok(rep) => {
                     println!("function: {}", rep.function);
                     println!(
-                        "proof: tested={} (incl. {} large), mismatches={}",
-                        rep.tested, rep.large_tested, rep.mismatches
+                        "proof: tested={} (incl. {} large), skipped={} (interpreter rejected, e.g. division by zero), mismatches={}",
+                        rep.tested, rep.large_tested, rep.skipped, rep.mismatches
                     );
                     if !rep.mismatch_examples.is_empty() {
                         println!("mismatch examples: {:?}", rep.mismatch_examples);

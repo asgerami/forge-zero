@@ -1,6 +1,6 @@
 [package]
 name = "forge-zero"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Forge Zero: self-optimizing WASM sandbox for agents (tiny WASM microkernel + live self-optimization + proof before hot-swap)"
 license = "MIT"
@@ -19,3 +19,6 @@ libloading = "0.8"
 [profile.release]
 opt-level = 2
 debug = false
+strip = true
+lto = "fat"
+codegen-units = 1

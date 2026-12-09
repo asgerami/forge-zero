@@ -1,9 +1,128 @@
 # Forge Zero benchmarks — real numbers, this machine
 
-Measured 2026-12-08 on this VM (4 CPUs, ~7.8 GB RAM, Rust 1.100.1,
-`cargo build --release -j1`, binary `target/release/forge`, 5.6 MB).
+Measured on this VM (4 CPUs, ~7.8 GB RAM, Rust 1.100.1,
+`cargo build --release -j1`, binary `target/release/forge`).
 Numbers vary a few percent run to run; the tables below are one full
 `forge demo` run and one separate `forge bench` run the same day.
+Latest version first (v0.4.0); older versions below for comparison.
+
+## v0.4.0 — `forge demo` (final run, 2026-12-09)
+
+```
+Forge Zero 0.4.0 -- self-optimizing WASM sandbox for agents
+Local only. Single binary. No cloud. No network.
+
+== 1. WASM sandbox ==
+guest hello: result=99 export=main boot=0.17 ms fuel_used=124/1000000 logs=[42] kv={3: 99}
+examples/hello.wat: result=99 boot=0.03 ms
+examples/hello_str.wat: str_result=Some("hello from forge") logs_str=["hello from forge"] str_kv={"greeting": "from wasm"} boot=0.12 ms
+-- loop bomb (infinite loop guest, fuel=10_000) --
+killed as designed: out of fuel (guest trapped: all fuel consumed by WebAssembly)
+
+== 2. ForgeLang profiler (tree-walking interpreter) ==
+function            calls          total     avg/call
+fib                 65673      936.11 ms      14.3 us
+sum                     2        9.33 ms      4.66 ms
+float_sum               1       941.4 us     941.4 us
+is_prime                2       425.5 us     212.8 us
+gcd                     4        24.1 us       6.0 us
+arr_sum_n               1        15.2 us      15.2 us
+float_mean              1         2.5 us       2.5 us
+arr_total               1         2.2 us       2.2 us
+str_len                 1         962 ns       962 ns
+Hottest function: fib
+
+== 3. Self-optimizer: proof before hot-swap (fib) ==
+proof: tested=1008 inputs (1000+ deterministic + edge + large), mismatches=0
+swapped: true  before=194.63 ms  after=409.5 us  speedup=475.3x  bench_arg=[25]
+rust source: /home/hatch/workspace/forge-zero/.forge/opt/forge-zero-opt-20204-0/fib.rs
+compiled lib: /home/hatch/workspace/forge-zero/.forge/opt/forge-zero-opt-20204-0/libfib.so
+after hot-swap, fib(25) = 75025 (optimized=true)
+
+== 3b. v0.3: float / string / array optimization ==
+float_sum: proof tested=1008 mismatches=0 swapped=true speedup=403.0x  float_sum(1000) = 500500.0 (optimized=true)
+str_len: proof tested=1006 mismatches=0 swapped=true speedup=4.7x  str_len(hello forge zero) = 16 (optimized=true)
+arr_total: proof tested=1003 mismatches=0 swapped=true speedup=3.1x  arr_total([1, 2, 3, 4, 5, 6, …) = 55 (optimized=true)
+
+== 4. Benchmark: interpreter vs optimized ==
+function   arg                     interpreted    optimized hand-written   speedup   opt/hand
+fib        25                        198.38 ms     411.2 us     409.9 us    482.5x      1.00x
+sum        10000                       7.20 ms       2.8 us       2.7 us   2550.1x      1.05x
+is_prime   7919                        66.3 us       383 ns       352 ns    173.2x      1.09x
+float_sum  1000                       664.9 us       1.8 us       1.6 us    367.4x      1.11x
+float_mean 10, 20, 30, 40               1.1 us        76 ns         6 ns     14.2x     12.67x
+str_len    hello forge zero             626 ns       132 ns         5 ns      4.7x     26.40x
+concat_len hello , forge                768 ns       261 ns        79 ns      2.9x      3.30x
+arr_total  [1, 2, 3, 4, 5, 6, …         739 ns       819 ns        33 ns      0.9x     24.82x
+arr_mean   [1.5, 2.5, 3.5, 4.5]         576 ns       202 ns       124 ns      2.9x      1.63x
+arr_sum_n  10                          10.3 us        91 ns        11 ns    113.1x      8.27x
+hand-written = same algorithm, written by hand in Rust. opt/hand near 1.0 means the generated code is as fast as hand-written Rust.
+
+== 5. MCP + KV + watch (v0.4) ==
+Run `forge serve` and send JSON-RPC over stdio.
+Tools: forge_run, forge_profile, forge_optimize, forge_bench, forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list, forge_kv_get_num, forge_kv_set_num
+Try: forge kv set hello world && forge kv get hello && forge kv list
+Try: forge kv set-num 3 99 && forge kv get-num 3
+Try: forge watch examples/fib.forge --once
+
+== 6. WASM -> ForgeLang bridge (v0.4) ==
+bridge: fib optimized, proof tested=1008 mismatches=0 swapped=true
+bridge guest: result=0 logs=[55, 5050, 21] logs_str=[] (fib(10)=55, sum(100)=5050, gcd(1071,462)=21)
+
+Demo done. Try: forge run examples/bridge.wat | forge bench | forge optimize --fn sum
+```
+
+## v0.4.0 — `forge bench` (separate run, same day)
+
+```
+function   arg                     interpreted    optimized hand-written   speedup   opt/hand
+fib        25                        192.78 ms     412.3 us     406.1 us    467.6x      1.02x
+sum        10000                       7.31 ms       2.9 us       2.8 us   2517.3x      1.05x
+is_prime   7919                        69.7 us       344 ns       331 ns    202.8x      1.04x
+float_sum  1000                       732.2 us       1.9 us       1.6 us    392.8x      1.13x
+float_mean 10, 20, 30, 40               1.1 us       220 ns         6 ns      4.8x     36.67x
+str_len    hello forge zero             513 ns       109 ns         5 ns      4.7x     21.80x
+concat_len hello , forge                1.1 us       493 ns        79 ns      2.3x      6.24x
+arr_total  [1, 2, 3, 4, 5, 6, …         612 ns       219 ns        33 ns      2.8x      6.64x
+arr_mean   [1.5, 2.5, 3.5, 4.5]         577 ns       202 ns        26 ns      2.9x      7.77x
+arr_sum_n  10                          11.8 us        91 ns        11 ns    129.7x      8.27x
+hand-written = same algorithm, written by hand in Rust. opt/hand near 1.0 means the generated code is as fast as hand-written Rust.
+```
+
+## What v0.4 changed
+
+- **Binary size**: 5,944,600 bytes (v0.3.0, clean build 2m38s) ->
+  3,505,368 bytes (v0.4.0, clean build 2m21s), a 41% reduction
+  (2,439,232 bytes saved), from profile changes only. The final
+  incremental rebuild after the last source change is 3,505,432
+  bytes (64 bytes of added strings); both are ~3.5 MB:
+  `strip = true`, `lto = "fat"`, `codegen-units = 1` in
+  `Cargo.toml`. No dependencies removed. The fat-LTO build did not
+  get slower on this VM (2m21s vs 2m38s; run-to-run variance
+  dominates at this size). The 6 MiB budget in the test suite
+  (`release_binary_stays_under_6mb`) now has real headroom.
+- **Bridge**: `forge run examples/bridge.wat` logs `[55, 5050, 21]`
+  (fib(10), sum(100), gcd(1071,462)); demo section 6 optimizes
+  fib first (proof 1008/0, swapped) and the guest's fib(10) then
+  goes through the compiled version with the same result.
+- **Second oracle**: fib/sum/is_prime proofs now also check the
+  compiled version against an independent iterative Rust reference.
+  Same deterministic inputs, two checkers. No change to the
+  headline numbers — the oracle agrees with the interpreter on
+  every proof input.
+- **Proof domain**: `forge optimize --fn is_prime_from` reports
+  `tested=1030, skipped=6, mismatches=0, swapped=true`, before
+  175.7 us -> after 408 ns, 430.6x. The 6 skipped inputs are the
+  d=0 edge cases where the interpreter returns "division by zero";
+  they are counted, not silently dropped.
+- Sandbox boot is unchanged (0.12–0.17 ms in this run). The
+  interpreter and generated-code times are unchanged within noise
+  vs v0.3 (fib ~195 ms -> ~410 us, opt/hand 1.00–1.02x). The
+  sub-microsecond rows are still noise-dominated (see the v0.3
+  note below); arr_total's 0.9x speedup and 24.82x opt/hand in
+  this demo run are timer noise at ~800 ns, not a regression —
+  the separate bench run the same day shows arr_total at 2.8x /
+  6.64x.
 
 ## v0.2.0 — `forge demo` (final run)
 
@@ -83,10 +202,11 @@ hand-written = same algorithm, written by hand in Rust. opt/hand near 1.0 means 
 - Proof cost: the fib proof (1008 inputs) takes ~1–2 s in the
   release demo, because the interpreter is slow on fib. That cost
   is paid once per optimize, not per call.
-- Binary size: 5.6 MB (`ls -lh target/release/forge`), up from
-  5.4 MB in v0.1 (new KV/watch/bench code). A single binary with
-  wasmi + clap + serde_json inside. Shrinking it (strip, LTO,
-  fewer deps) is on the roadmap.
+- Binary size: 5.6 MB in v0.2 (`ls -lh target/release/forge`), up
+  from 5.4 MB in v0.1 (new KV/watch/bench code). A single binary
+  with wasmi + clap + serde_json inside. v0.4 shrank it to
+  3,505,368 bytes with strip + fat LTO (see "What v0.4 changed"
+  above); no dependencies were removed.
 
 ## v0.1.0 numbers (for comparison, same machine, 2026-12-08)
 
