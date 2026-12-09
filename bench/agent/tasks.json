@@ -1,0 +1,1751 @@
+{
+ "version": 1,
+ "tasks": [
+  {
+   "id": "clamp",
+   "signature": "clamp(x: int, lo: int, hi: int) -> int",
+   "prompt": "Return x limited to the range [lo, hi] (lo <= hi).",
+   "examples": [
+    {
+     "args": [
+      5,
+      0,
+      3
+     ],
+     "expect": 3
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      5,
+      0,
+      3
+     ],
+     "expect": 3
+    },
+    {
+     "args": [
+      -2,
+      0,
+      3
+     ],
+     "expect": 0
+    },
+    {
+     "args": [
+      2,
+      0,
+      3
+     ],
+     "expect": 2
+    },
+    {
+     "args": [
+      7,
+      7,
+      7
+     ],
+     "expect": 7
+    },
+    {
+     "args": [
+      -9223372036854775807,
+      -5,
+      5
+     ],
+     "expect": -5
+    }
+   ],
+   "reference": [
+    "fn clamp(x: int, lo: int, hi: int) -> int = max(lo, min(x, hi))"
+   ],
+   "tags": [
+    "warmup"
+   ]
+  },
+  {
+   "id": "fizzbuzz",
+   "signature": "fizzbuzz(n: int) -> str",
+   "prompt": "Return \"FizzBuzz\" if n is divisible by 15, \"Fizz\" if by 3, \"Buzz\" if by 5, otherwise n as a decimal string.",
+   "examples": [
+    {
+     "args": [
+      9
+     ],
+     "expect": "Fizz"
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      15
+     ],
+     "expect": "FizzBuzz"
+    },
+    {
+     "args": [
+      9
+     ],
+     "expect": "Fizz"
+    },
+    {
+     "args": [
+      10
+     ],
+     "expect": "Buzz"
+    },
+    {
+     "args": [
+      7
+     ],
+     "expect": "7"
+    },
+    {
+     "args": [
+      0
+     ],
+     "expect": "FizzBuzz"
+    },
+    {
+     "args": [
+      -3
+     ],
+     "expect": "Fizz"
+    }
+   ],
+   "reference": [
+    "fn fizzbuzz(n: int) -> str =",
+    "  if n % 15 == 0 { \"FizzBuzz\" } else { if n % 3 == 0 { \"Fizz\" } else { if n % 5 == 0 { \"Buzz\" } else { str(n) } } }"
+   ],
+   "tags": [
+    "strings"
+   ]
+  },
+  {
+   "id": "is_palindrome",
+   "signature": "is_palindrome(s: str) -> int",
+   "prompt": "Return 1 if s reads the same forwards and backwards (byte for byte, case-sensitive), else 0. The empty string is a palindrome.",
+   "examples": [
+    {
+     "args": [
+      "racecar"
+     ],
+     "expect": 1
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      "racecar"
+     ],
+     "expect": 1
+    },
+    {
+     "args": [
+      "abca"
+     ],
+     "expect": 0
+    },
+    {
+     "args": [
+      ""
+     ],
+     "expect": 1
+    },
+    {
+     "args": [
+      "a"
+     ],
+     "expect": 1
+    },
+    {
+     "args": [
+      "Aa"
+     ],
+     "expect": 0
+    },
+    {
+     "args": [
+      "abba"
+     ],
+     "expect": 1
+    }
+   ],
+   "reference": [
+    "fn is_palindrome(s: str) -> int = {",
+    "  let i = 0; let j = len(s) - 1; let ok = 1;",
+    "  while i < j { if code(s, i) != code(s, j) { ok = 0; } i = i + 1; j = j - 1; }",
+    "  ok",
+    "}"
+   ],
+   "tags": [
+    "strings"
+   ]
+  },
+  {
+   "id": "reverse_str",
+   "signature": "reverse_str(s: str) -> str",
+   "prompt": "Return s reversed. Inputs are ASCII.",
+   "examples": [
+    {
+     "args": [
+      "abc"
+     ],
+     "expect": "cba"
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      "abc"
+     ],
+     "expect": "cba"
+    },
+    {
+     "args": [
+      ""
+     ],
+     "expect": ""
+    },
+    {
+     "args": [
+      "a"
+     ],
+     "expect": "a"
+    },
+    {
+     "args": [
+      "hello world"
+     ],
+     "expect": "dlrow olleh"
+    }
+   ],
+   "reference": [
+    "fn reverse_str(s: str) -> str = {",
+    "  let out = \"\"; let i = len(s) - 1;",
+    "  while i >= 0 { out = out + substr(s, i, 1); i = i - 1; }",
+    "  out",
+    "}"
+   ],
+   "tags": [
+    "strings"
+   ]
+  },
+  {
+   "id": "vowel_count",
+   "signature": "vowel_count(s: str) -> int",
+   "prompt": "Count the vowels a, e, i, o, u in s, in either case.",
+   "examples": [
+    {
+     "args": [
+      "Hello"
+     ],
+     "expect": 2
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      "Hello"
+     ],
+     "expect": 2
+    },
+    {
+     "args": [
+      "AEIOU aeiou"
+     ],
+     "expect": 10
+    },
+    {
+     "args": [
+      "rhythm"
+     ],
+     "expect": 0
+    },
+    {
+     "args": [
+      ""
+     ],
+     "expect": 0
+    }
+   ],
+   "reference": [
+    "fn vowel_count(s: str) -> int = {",
+    "  let n = 0; let i = 0;",
+    "  while i < len(s) {",
+    "    if find(\"aeiouAEIOU\", substr(s, i, 1)) >= 0 { n = n + 1; }",
+    "    i = i + 1;",
+    "  }",
+    "  n",
+    "}"
+   ],
+   "tags": [
+    "strings"
+   ]
+  },
+  {
+   "id": "run_length",
+   "signature": "run_length(s: str) -> str",
+   "prompt": "Run-length encode s: each run of the same character becomes the character followed by the run length. \"aaabcc\" -> \"a3b1c2\". The empty string encodes to \"\".",
+   "examples": [
+    {
+     "args": [
+      "aaabcc"
+     ],
+     "expect": "a3b1c2"
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      "aaabcc"
+     ],
+     "expect": "a3b1c2"
+    },
+    {
+     "args": [
+      ""
+     ],
+     "expect": ""
+    },
+    {
+     "args": [
+      "a"
+     ],
+     "expect": "a1"
+    },
+    {
+     "args": [
+      "abc"
+     ],
+     "expect": "a1b1c1"
+    },
+    {
+     "args": [
+      "zzzzzzzzzzzz"
+     ],
+     "expect": "z12"
+    }
+   ],
+   "reference": [
+    "fn run_length(s: str) -> str = {",
+    "  let out = \"\"; let i = 0;",
+    "  while i < len(s) {",
+    "    let j = i;",
+    "    while j < len(s) && code(s, j) == code(s, i) { j = j + 1; }",
+    "    out = out + substr(s, i, 1) + str(j - i);",
+    "    i = j;",
+    "  }",
+    "  out",
+    "}"
+   ],
+   "tags": [
+    "strings"
+   ]
+  },
+  {
+   "id": "balanced",
+   "signature": "balanced(s: str) -> int",
+   "prompt": "Return 1 if the brackets ()[]{} in s are balanced and properly nested, else 0. Other characters are ignored.",
+   "examples": [
+    {
+     "args": [
+      "([]{})"
+     ],
+     "expect": 1
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      "([]{})"
+     ],
+     "expect": 1
+    },
+    {
+     "args": [
+      "(]"
+     ],
+     "expect": 0
+    },
+    {
+     "args": [
+      ""
+     ],
+     "expect": 1
+    },
+    {
+     "args": [
+      "((("
+     ],
+     "expect": 0
+    },
+    {
+     "args": [
+      "a(b)c[d]"
+     ],
+     "expect": 1
+    },
+    {
+     "args": [
+      "())("
+     ],
+     "expect": 0
+    },
+    {
+     "args": [
+      "{[()]}"
+     ],
+     "expect": 1
+    }
+   ],
+   "reference": [
+    "fn balanced(s: str) -> int = {",
+    "  let stack = [0]; let top = 0; let ok = 1; let i = 0;",
+    "  while i < len(s) {",
+    "    let c = substr(s, i, 1);",
+    "    let o = find(\"([{\", c);",
+    "    let k = find(\")]}\", c);",
+    "    if o >= 0 { top = top + 1; if top < len(stack) { stack[top] = o; } else { stack = push(stack, o); } }",
+    "    if k >= 0 { if top == 0 { ok = 0; } else { if stack[top] != k { ok = 0; } top = top - 1; } }",
+    "    i = i + 1;",
+    "  }",
+    "  if top == 0 { ok } else { 0 }",
+    "}"
+   ],
+   "tags": [
+    "strings",
+    "arrays"
+   ]
+  },
+  {
+   "id": "binary_search",
+   "signature": "binary_search(xs: [int], target: int) -> int",
+   "prompt": "xs is sorted ascending. Return the index of target in xs, or -1 if it is not there. If target occurs more than once, return the smallest matching index.",
+   "examples": [
+    {
+     "args": [
+      [
+       1,
+       3,
+       5,
+       7
+      ],
+      5
+     ],
+     "expect": 2
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      [
+       1,
+       3,
+       5,
+       7
+      ],
+      5
+     ],
+     "expect": 2
+    },
+    {
+     "args": [
+      [
+       1,
+       3,
+       5,
+       7
+      ],
+      4
+     ],
+     "expect": -1
+    },
+    {
+     "args": [
+      [],
+      1
+     ],
+     "expect": -1
+    },
+    {
+     "args": [
+      [
+       2,
+       2,
+       2,
+       3
+      ],
+      2
+     ],
+     "expect": 0
+    },
+    {
+     "args": [
+      [
+       1,
+       3,
+       5,
+       7
+      ],
+      7
+     ],
+     "expect": 3
+    },
+    {
+     "args": [
+      [
+       1,
+       3,
+       5,
+       7
+      ],
+      1
+     ],
+     "expect": 0
+    }
+   ],
+   "reference": [
+    "fn binary_search(xs: [int], target: int) -> int = {",
+    "  let lo = 0; let hi = len(xs);",
+    "  while lo < hi { let mid = (lo + hi) / 2; if xs[mid] < target { lo = mid + 1; } else { hi = mid; } }",
+    "  if lo < len(xs) && xs[lo] == target { lo } else { -1 }",
+    "}"
+   ],
+   "tags": [
+    "arrays"
+   ]
+  },
+  {
+   "id": "dedupe",
+   "signature": "dedupe(xs: [int]) -> [int]",
+   "prompt": "Return xs with repeated values removed, keeping the first occurrence of each value, in order.",
+   "examples": [
+    {
+     "args": [
+      [
+       3,
+       1,
+       3,
+       2,
+       1
+      ]
+     ],
+     "expect": [
+      3,
+      1,
+      2
+     ]
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      [
+       3,
+       1,
+       3,
+       2,
+       1
+      ]
+     ],
+     "expect": [
+      3,
+      1,
+      2
+     ]
+    },
+    {
+     "args": [
+      []
+     ],
+     "expect": []
+    },
+    {
+     "args": [
+      [
+       5,
+       5,
+       5
+      ]
+     ],
+     "expect": [
+      5
+     ]
+    },
+    {
+     "args": [
+      [
+       1,
+       2,
+       3
+      ]
+     ],
+     "expect": [
+      1,
+      2,
+      3
+     ]
+    }
+   ],
+   "reference": [
+    "fn dedupe(xs: [int]) -> [int] = {",
+    "  let out = []; let i = 0;",
+    "  while i < len(xs) {",
+    "    let seen = 0; let j = 0;",
+    "    while j < len(out) { if out[j] == xs[i] { seen = 1; } j = j + 1; }",
+    "    if seen == 0 { out = push(out, xs[i]); }",
+    "    i = i + 1;",
+    "  }",
+    "  out",
+    "}"
+   ],
+   "tags": [
+    "arrays"
+   ]
+  },
+  {
+   "id": "running_sum",
+   "signature": "running_sum(xs: [int]) -> [int]",
+   "prompt": "Return the running (prefix) sums of xs: element i of the result is xs[0] + ... + xs[i].",
+   "examples": [
+    {
+     "args": [
+      [
+       1,
+       2,
+       3
+      ]
+     ],
+     "expect": [
+      1,
+      3,
+      6
+     ]
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      [
+       1,
+       2,
+       3
+      ]
+     ],
+     "expect": [
+      1,
+      3,
+      6
+     ]
+    },
+    {
+     "args": [
+      []
+     ],
+     "expect": []
+    },
+    {
+     "args": [
+      [
+       5
+      ]
+     ],
+     "expect": [
+      5
+     ]
+    },
+    {
+     "args": [
+      [
+       -1,
+       1,
+       -1
+      ]
+     ],
+     "expect": [
+      -1,
+      0,
+      -1
+     ]
+    }
+   ],
+   "reference": [
+    "fn running_sum(xs: [int]) -> [int] = {",
+    "  let i = 1;",
+    "  while i < len(xs) { xs[i] = xs[i] + xs[i - 1]; i = i + 1; }",
+    "  xs",
+    "}"
+   ],
+   "tags": [
+    "arrays"
+   ]
+  },
+  {
+   "id": "primes_upto",
+   "signature": "primes_upto(n: int) -> [int]",
+   "prompt": "Return all primes p with 2 <= p <= n, ascending.",
+   "examples": [
+    {
+     "args": [
+      10
+     ],
+     "expect": [
+      2,
+      3,
+      5,
+      7
+     ]
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      10
+     ],
+     "expect": [
+      2,
+      3,
+      5,
+      7
+     ]
+    },
+    {
+     "args": [
+      1
+     ],
+     "expect": []
+    },
+    {
+     "args": [
+      2
+     ],
+     "expect": [
+      2
+     ]
+    },
+    {
+     "args": [
+      30
+     ],
+     "expect": [
+      2,
+      3,
+      5,
+      7,
+      11,
+      13,
+      17,
+      19,
+      23,
+      29
+     ]
+    },
+    {
+     "args": [
+      -5
+     ],
+     "expect": []
+    }
+   ],
+   "reference": [
+    "fn primes_upto(n: int) -> [int] = {",
+    "  let out = []; let k = 2;",
+    "  while k <= n {",
+    "    let d = 2; let prime = 1;",
+    "    while d * d <= k { if k % d == 0 { prime = 0; } d = d + 1; }",
+    "    if prime == 1 { out = push(out, k); }",
+    "    k = k + 1;",
+    "  }",
+    "  out",
+    "}"
+   ],
+   "tags": [
+    "arrays",
+    "math"
+   ]
+  },
+  {
+   "id": "lcm",
+   "signature": "lcm(a: int, b: int) -> int",
+   "prompt": "Return the least common multiple of a and b (both >= 1).",
+   "examples": [
+    {
+     "args": [
+      4,
+      6
+     ],
+     "expect": 12
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      4,
+      6
+     ],
+     "expect": 12
+    },
+    {
+     "args": [
+      1,
+      1
+     ],
+     "expect": 1
+    },
+    {
+     "args": [
+      7,
+      13
+     ],
+     "expect": 91
+    },
+    {
+     "args": [
+      12,
+      18
+     ],
+     "expect": 36
+    },
+    {
+     "args": [
+      100000,
+      250000
+     ],
+     "expect": 500000
+    }
+   ],
+   "reference": [
+    "fn gcd2(a: int, b: int) -> int = if b == 0 { a } else { gcd2(b, a % b) }",
+    "fn lcm(a: int, b: int) -> int = a / gcd2(a, b) * b"
+   ],
+   "tags": [
+    "math",
+    "helpers"
+   ]
+  },
+  {
+   "id": "digit_sum",
+   "signature": "digit_sum(n: int) -> int",
+   "prompt": "Return the sum of the decimal digits of n. For negative n use its absolute value.",
+   "examples": [
+    {
+     "args": [
+      1234
+     ],
+     "expect": 10
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      1234
+     ],
+     "expect": 10
+    },
+    {
+     "args": [
+      0
+     ],
+     "expect": 0
+    },
+    {
+     "args": [
+      -56
+     ],
+     "expect": 11
+    },
+    {
+     "args": [
+      9
+     ],
+     "expect": 9
+    },
+    {
+     "args": [
+      1000000007
+     ],
+     "expect": 8
+    }
+   ],
+   "reference": [
+    "fn digit_sum(n: int) -> int = {",
+    "  let m = abs(n); let s = 0;",
+    "  while m > 0 { s = s + m % 10; m = m / 10; }",
+    "  s",
+    "}"
+   ],
+   "tags": [
+    "math"
+   ]
+  },
+  {
+   "id": "to_binary",
+   "signature": "to_binary(n: int) -> str",
+   "prompt": "Return the binary representation of n (n >= 0) without leading zeros; 0 is \"0\".",
+   "examples": [
+    {
+     "args": [
+      5
+     ],
+     "expect": "101"
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      5
+     ],
+     "expect": "101"
+    },
+    {
+     "args": [
+      0
+     ],
+     "expect": "0"
+    },
+    {
+     "args": [
+      1
+     ],
+     "expect": "1"
+    },
+    {
+     "args": [
+      255
+     ],
+     "expect": "11111111"
+    },
+    {
+     "args": [
+      1024
+     ],
+     "expect": "10000000000"
+    }
+   ],
+   "reference": [
+    "fn to_binary(n: int) -> str =",
+    "  if n == 0 { \"0\" } else {",
+    "    let out = \"\"; let m = n;",
+    "    while m > 0 { out = str(m % 2) + out; m = m / 2; }",
+    "    out",
+    "  }"
+   ],
+   "tags": [
+    "strings",
+    "math"
+   ]
+  },
+  {
+   "id": "sum_csv",
+   "signature": "sum_csv(s: str) -> int",
+   "prompt": "s is a comma-separated list of integers (possibly negative, no spaces), e.g. \"1,2,-3\". Return their sum. The empty string sums to 0.",
+   "examples": [
+    {
+     "args": [
+      "1,2,3"
+     ],
+     "expect": 6
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      "1,2,3"
+     ],
+     "expect": 6
+    },
+    {
+     "args": [
+      ""
+     ],
+     "expect": 0
+    },
+    {
+     "args": [
+      "42"
+     ],
+     "expect": 42
+    },
+    {
+     "args": [
+      "10,-20,5"
+     ],
+     "expect": -5
+    },
+    {
+     "args": [
+      "0,0,0,1"
+     ],
+     "expect": 1
+    }
+   ],
+   "reference": [
+    "fn sum_csv(s: str) -> int = {",
+    "  let total = 0; let rest = s;",
+    "  while len(rest) > 0 {",
+    "    let i = find(rest, \",\");",
+    "    if i < 0 { total = total + int(rest); rest = \"\"; }",
+    "    else { total = total + int(substr(rest, 0, i)); rest = substr(rest, i + 1, len(rest)); }",
+    "  }",
+    "  total",
+    "}"
+   ],
+   "tags": [
+    "strings",
+    "parsing"
+   ]
+  },
+  {
+   "id": "caesar",
+   "signature": "caesar(s: str, k: int) -> str",
+   "prompt": "Shift each ASCII letter in s by k positions in the alphabet, wrapping around and keeping case; k may be negative or larger than 26. Other characters are unchanged.",
+   "examples": [
+    {
+     "args": [
+      "Hello, World!",
+      3
+     ],
+     "expect": "Khoor, Zruog!"
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      "Hello, World!",
+      3
+     ],
+     "expect": "Khoor, Zruog!"
+    },
+    {
+     "args": [
+      "abc",
+      -1
+     ],
+     "expect": "zab"
+    },
+    {
+     "args": [
+      "xyz",
+      29
+     ],
+     "expect": "abc"
+    },
+    {
+     "args": [
+      "",
+      5
+     ],
+     "expect": ""
+    },
+    {
+     "args": [
+      "Zz",
+      -52
+     ],
+     "expect": "Zz"
+    }
+   ],
+   "reference": [
+    "fn shift(c: int, base: int, k: int) -> int = (c - base + k % 26 + 26) % 26 + base",
+    "fn caesar(s: str, k: int) -> str = {",
+    "  let out = \"\"; let i = 0;",
+    "  while i < len(s) {",
+    "    let c = code(s, i);",
+    "    if c >= 97 && c <= 122 { out = out + chr(shift(c, 97, k)); }",
+    "    else { if c >= 65 && c <= 90 { out = out + chr(shift(c, 65, k)); } else { out = out + substr(s, i, 1); } }",
+    "    i = i + 1;",
+    "  }",
+    "  out",
+    "}"
+   ],
+   "tags": [
+    "strings",
+    "helpers"
+   ]
+  },
+  {
+   "id": "longest_word",
+   "signature": "longest_word(s: str) -> int",
+   "prompt": "Return the length of the longest word in s, where words are separated by one or more spaces. 0 if there are no words.",
+   "examples": [
+    {
+     "args": [
+      "the quick brown fox"
+     ],
+     "expect": 5
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      "the quick brown fox"
+     ],
+     "expect": 5
+    },
+    {
+     "args": [
+      ""
+     ],
+     "expect": 0
+    },
+    {
+     "args": [
+      "   "
+     ],
+     "expect": 0
+    },
+    {
+     "args": [
+      "a  bb   ccc "
+     ],
+     "expect": 3
+    },
+    {
+     "args": [
+      "supercalifragilistic"
+     ],
+     "expect": 20
+    }
+   ],
+   "reference": [
+    "fn longest_word(s: str) -> int = {",
+    "  let best = 0; let cur = 0; let i = 0;",
+    "  while i < len(s) {",
+    "    if code(s, i) == 32 { cur = 0; } else { cur = cur + 1; best = max(best, cur); }",
+    "    i = i + 1;",
+    "  }",
+    "  best",
+    "}"
+   ],
+   "tags": [
+    "strings"
+   ]
+  },
+  {
+   "id": "median",
+   "signature": "median(xs: [float]) -> float",
+   "prompt": "Return the median of xs (non-empty): the middle element after sorting, or the mean of the two middle elements for an even length.",
+   "examples": [
+    {
+     "args": [
+      [
+       3.0,
+       1.0,
+       2.0
+      ]
+     ],
+     "expect": 2.0
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      [
+       3.0,
+       1.0,
+       2.0
+      ]
+     ],
+     "expect": 2.0
+    },
+    {
+     "args": [
+      [
+       4.0,
+       1.0,
+       3.0,
+       2.0
+      ]
+     ],
+     "expect": 2.5
+    },
+    {
+     "args": [
+      [
+       7.5
+      ]
+     ],
+     "expect": 7.5
+    },
+    {
+     "args": [
+      [
+       -1.0,
+       -1.0
+      ]
+     ],
+     "expect": -1.0
+    },
+    {
+     "args": [
+      [
+       5,
+       1,
+       4,
+       2,
+       3
+      ]
+     ],
+     "expect": 3.0
+    }
+   ],
+   "reference": [
+    "fn median(xs: [float]) -> float = {",
+    "  let n = len(xs); let i = 1;",
+    "  while i < n {",
+    "    let x = xs[i]; let j = i - 1;",
+    "    while j >= 0 && xs[j] > x { xs[j + 1] = xs[j]; j = j - 1; }",
+    "    xs[j + 1] = x; i = i + 1;",
+    "  }",
+    "  if n % 2 == 1 { xs[n / 2] } else { (xs[n / 2 - 1] + xs[n / 2]) / 2.0 }",
+    "}"
+   ],
+   "tags": [
+    "arrays",
+    "floats"
+   ]
+  },
+  {
+   "id": "transpose",
+   "signature": "transpose(m: [[int]]) -> [[int]]",
+   "prompt": "Return the transpose of the matrix m (a list of rows, all the same length). The transpose of [] is [].",
+   "examples": [
+    {
+     "args": [
+      [
+       [
+        1,
+        2,
+        3
+       ],
+       [
+        4,
+        5,
+        6
+       ]
+      ]
+     ],
+     "expect": [
+      [
+       1,
+       4
+      ],
+      [
+       2,
+       5
+      ],
+      [
+       3,
+       6
+      ]
+     ]
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      [
+       [
+        1,
+        2,
+        3
+       ],
+       [
+        4,
+        5,
+        6
+       ]
+      ]
+     ],
+     "expect": [
+      [
+       1,
+       4
+      ],
+      [
+       2,
+       5
+      ],
+      [
+       3,
+       6
+      ]
+     ]
+    },
+    {
+     "args": [
+      []
+     ],
+     "expect": []
+    },
+    {
+     "args": [
+      [
+       [
+        1
+       ]
+      ]
+     ],
+     "expect": [
+      [
+       1
+      ]
+     ]
+    },
+    {
+     "args": [
+      [
+       [
+        1,
+        2
+       ]
+      ]
+     ],
+     "expect": [
+      [
+       1
+      ],
+      [
+       2
+      ]
+     ]
+    }
+   ],
+   "reference": [
+    "fn transpose(m: [[int]]) -> [[int]] = {",
+    "  let out = [[0]]; out = [];",
+    "  if len(m) > 0 {",
+    "    let j = 0;",
+    "    while j < len(m[0]) {",
+    "      let col = [0]; col = [];",
+    "      let i = 0;",
+    "      while i < len(m) { col = push(col, m[i][j]); i = i + 1; }",
+    "      out = push(out, col);",
+    "      j = j + 1;",
+    "    }",
+    "  }",
+    "  out",
+    "}"
+   ],
+   "tags": [
+    "arrays",
+    "nested"
+   ]
+  },
+  {
+   "id": "collatz_steps",
+   "signature": "collatz_steps(n: int) -> int",
+   "prompt": "Return how many steps the Collatz process takes to reach 1 from n (n >= 1): if even, n = n / 2, else n = 3n + 1.",
+   "examples": [
+    {
+     "args": [
+      6
+     ],
+     "expect": 8
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      6
+     ],
+     "expect": 8
+    },
+    {
+     "args": [
+      1
+     ],
+     "expect": 0
+    },
+    {
+     "args": [
+      27
+     ],
+     "expect": 111
+    },
+    {
+     "args": [
+      2
+     ],
+     "expect": 1
+    }
+   ],
+   "reference": [
+    "fn collatz_steps(n: int) -> int = {",
+    "  let steps = 0; let m = n;",
+    "  while m != 1 { if m % 2 == 0 { m = m / 2; } else { m = 3 * m + 1; } steps = steps + 1; }",
+    "  steps",
+    "}"
+   ],
+   "tags": [
+    "math"
+   ]
+  },
+  {
+   "id": "title_case",
+   "signature": "title_case(s: str) -> str",
+   "prompt": "Capitalize the first letter of every word in s and lowercase the other letters. Words are separated by spaces; keep the spaces as they are. ASCII only.",
+   "examples": [
+    {
+     "args": [
+      "hello WORLD"
+     ],
+     "expect": "Hello World"
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      "hello WORLD"
+     ],
+     "expect": "Hello World"
+    },
+    {
+     "args": [
+      ""
+     ],
+     "expect": ""
+    },
+    {
+     "args": [
+      "  a  b"
+     ],
+     "expect": "  A  B"
+    },
+    {
+     "args": [
+      "x1y z"
+     ],
+     "expect": "X1y Z"
+    }
+   ],
+   "reference": [
+    "fn title_case(s: str) -> str = {",
+    "  let out = \"\"; let i = 0; let start = 1;",
+    "  while i < len(s) {",
+    "    let c = code(s, i);",
+    "    if start == 1 && c >= 97 && c <= 122 { c = c - 32; }",
+    "    if start == 0 && c >= 65 && c <= 90 { c = c + 32; }",
+    "    out = out + chr(c);",
+    "    start = if c == 32 { 1 } else { 0 };",
+    "    i = i + 1;",
+    "  }",
+    "  out",
+    "}"
+   ],
+   "tags": [
+    "strings"
+   ]
+  },
+  {
+   "id": "roman",
+   "signature": "roman(n: int) -> str",
+   "prompt": "Convert n (1 <= n <= 3999) to a Roman numeral (e.g. 4 -> \"IV\", 1994 -> \"MCMXCIV\").",
+   "examples": [
+    {
+     "args": [
+      1994
+     ],
+     "expect": "MCMXCIV"
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      1994
+     ],
+     "expect": "MCMXCIV"
+    },
+    {
+     "args": [
+      1
+     ],
+     "expect": "I"
+    },
+    {
+     "args": [
+      4
+     ],
+     "expect": "IV"
+    },
+    {
+     "args": [
+      3999
+     ],
+     "expect": "MMMCMXCIX"
+    },
+    {
+     "args": [
+      58
+     ],
+     "expect": "LVIII"
+    },
+    {
+     "args": [
+      40
+     ],
+     "expect": "XL"
+    }
+   ],
+   "reference": [
+    "fn roman(n: int) -> str = {",
+    "  let vals = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1];",
+    "  let syms = \"M CMD CDC XCL XLX IXV IVI\";",
+    "  let out = \"\"; let m = n; let k = 0;",
+    "  while k < len(vals) {",
+    "    while m >= vals[k] { out = out + substr(syms, k * 2, if k % 2 == 0 { 1 } else { 2 }); m = m - vals[k]; }",
+    "    k = k + 1;",
+    "  }",
+    "  out",
+    "}"
+   ],
+   "tags": [
+    "strings",
+    "tables"
+   ]
+  },
+  {
+   "id": "word_freq_max",
+   "signature": "word_freq_max(s: str) -> str",
+   "prompt": "Return the most frequent word in s (words are separated by single spaces, lowercase ASCII). On a tie, return the word that appears first. Return \"\" for an empty string.",
+   "examples": [
+    {
+     "args": [
+      "a b a c b a"
+     ],
+     "expect": "a"
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      "a b a c b a"
+     ],
+     "expect": "a"
+    },
+    {
+     "args": [
+      ""
+     ],
+     "expect": ""
+    },
+    {
+     "args": [
+      "x y"
+     ],
+     "expect": "x"
+    },
+    {
+     "args": [
+      "b a a b"
+     ],
+     "expect": "b"
+    },
+    {
+     "args": [
+      "the cat the dog the end"
+     ],
+     "expect": "the"
+    }
+   ],
+   "reference": [
+    "fn word_at(s: str, start: int) -> str = {",
+    "  let j = start; while j < len(s) && code(s, j) != 32 { j = j + 1; } substr(s, start, j - start)",
+    "}",
+    "fn count_word(s: str, w: str) -> int = {",
+    "  let n = 0; let i = 0;",
+    "  while i < len(s) { let x = word_at(s, i); if x == w { n = n + 1; } i = i + len(x) + 1; }",
+    "  n",
+    "}",
+    "fn word_freq_max(s: str) -> str = {",
+    "  let best = \"\"; let best_n = 0; let i = 0;",
+    "  while i < len(s) {",
+    "    let w = word_at(s, i); let n = count_word(s, w);",
+    "    if n > best_n { best = w; best_n = n; }",
+    "    i = i + len(w) + 1;",
+    "  }",
+    "  best",
+    "}"
+   ],
+   "tags": [
+    "strings",
+    "helpers",
+    "maps"
+   ]
+  },
+  {
+   "id": "matrix_mult",
+   "signature": "matrix_mult(a: [[int]], b: [[int]]) -> [[int]]",
+   "prompt": "Multiply matrices a (n x k) and b (k x m) and return the n x m product. Inputs are non-empty and compatible.",
+   "examples": [
+    {
+     "args": [
+      [
+       [
+        1,
+        2
+       ],
+       [
+        3,
+        4
+       ]
+      ],
+      [
+       [
+        5,
+        6
+       ],
+       [
+        7,
+        8
+       ]
+      ]
+     ],
+     "expect": [
+      [
+       19,
+       22
+      ],
+      [
+       43,
+       50
+      ]
+     ]
+    }
+   ],
+   "hidden": [
+    {
+     "args": [
+      [
+       [
+        1,
+        2
+       ],
+       [
+        3,
+        4
+       ]
+      ],
+      [
+       [
+        5,
+        6
+       ],
+       [
+        7,
+        8
+       ]
+      ]
+     ],
+     "expect": [
+      [
+       19,
+       22
+      ],
+      [
+       43,
+       50
+      ]
+     ]
+    },
+    {
+     "args": [
+      [
+       [
+        2
+       ]
+      ],
+      [
+       [
+        3
+       ]
+      ]
+     ],
+     "expect": [
+      [
+       6
+      ]
+     ]
+    },
+    {
+     "args": [
+      [
+       [
+        1,
+        2,
+        3
+       ]
+      ],
+      [
+       [
+        1
+       ],
+       [
+        2
+       ],
+       [
+        3
+       ]
+      ]
+     ],
+     "expect": [
+      [
+       14
+      ]
+     ]
+    },
+    {
+     "args": [
+      [
+       [
+        1
+       ],
+       [
+        2
+       ]
+      ],
+      [
+       [
+        3,
+        4
+       ]
+      ]
+     ],
+     "expect": [
+      [
+       3,
+       4
+      ],
+      [
+       6,
+       8
+      ]
+     ]
+    }
+   ],
+   "reference": [
+    "fn matrix_mult(a: [[int]], b: [[int]]) -> [[int]] = {",
+    "  let out = [[0]]; out = [];",
+    "  let i = 0;",
+    "  while i < len(a) {",
+    "    let row = [0]; row = [];",
+    "    let j = 0;",
+    "    while j < len(b[0]) {",
+    "      let s = 0; let t = 0;",
+    "      while t < len(b) { s = s + a[i][t] * b[t][j]; t = t + 1; }",
+    "      row = push(row, s); j = j + 1;",
+    "    }",
+    "    out = push(out, row); i = i + 1;",
+    "  }",
+    "  out",
+    "}"
+   ],
+   "tags": [
+    "arrays",
+    "nested"
+   ]
+  }
+ ]
+}
