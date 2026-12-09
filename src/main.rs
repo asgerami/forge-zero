@@ -18,6 +18,7 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 
 use app::ForgeApp;
+use lang::Value;
 use optimizer::fmt_ns;
 
 #[derive(Parser)]
@@ -89,7 +90,7 @@ enum KvCommands {
 #[derive(Debug, Clone)]
 pub struct BenchRow {
     pub function: String,
-    pub bench_arg: Vec<i64>,
+    pub bench_arg: Vec<Value>,
     pub before_ns: u128,
     pub after_ns: u128,
     /// Hand-written Rust, same algorithm as the ForgeLang function.
@@ -147,16 +148,99 @@ fn hand_is_prime(n: i64) -> i64 {
     }
 }
 
-fn hand_call(name: &str, arg: &[i64]) -> i64 {
-    match (name, arg) {
-        ("fib", [a]) => hand_fib(*a),
-        ("sum", [a]) => hand_sum(*a),
-        ("is_prime", [a]) => hand_is_prime(*a),
-        _ => 0,
+fn hand_float_sum(n: i64) -> f64 {
+    let mut s = 0.0f64;
+    let mut i = 1;
+    while i <= n {
+        s += i as f64;
+        i += 1;
+    }
+    s
+}
+
+fn hand_float_mean(a: i64, b: i64, c: i64, d: i64) -> f64 {
+    (a + b + c + d) as f64 / 4.0
+}
+
+fn hand_str_len(s: &str) -> i64 {
+    s.len() as i64
+}
+
+fn hand_concat_len(a: &str, b: &str) -> i64 {
+    format!("{a}{b}").len() as i64
+}
+
+fn hand_arr_total(a: &[i64]) -> i64 {
+    a.iter().sum()
+}
+
+fn hand_arr_mean(a: &[f64]) -> f64 {
+    a.iter().sum::<f64>() / a.len() as f64
+}
+
+fn hand_arr_sum_n(n: i64) -> i64 {
+    let a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let mut s = 0;
+    let mut i = 0;
+    while i < n {
+        s += a[i as usize];
+        i += 1;
+    }
+    s
+}
+
+/// Compact arg list for tables: "10, 20, 30, 40" or "[1, 2, 3, …]".
+/// Long array/string args are truncated so the bench table stays
+/// aligned; the full values are in the JSON output.
+pub fn fmt_args(args: &[Value]) -> String {
+    let s = args
+        .iter()
+        .map(|v| format!("{v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if s.chars().count() > 20 {
+        format!("{}…", s.chars().take(19).collect::<String>())
+    } else {
+        s
     }
 }
 
-fn time_hand(name: &str, arg: &[i64], reps: usize) -> u128 {
+pub fn value_to_json(v: &Value) -> serde_json::Value {
+    match v {
+        Value::Int(n) => serde_json::json!(*n),
+        Value::Float(x) => serde_json::json!(*x),
+        Value::Str(s) => serde_json::json!(s),
+        Value::Arr(a) => serde_json::json!(a.iter().map(value_to_json).collect::<Vec<_>>()),
+    }
+}
+
+fn hand_call(name: &str, arg: &[Value]) -> Value {
+    match (name, arg) {
+        ("fib", [Value::Int(a)]) => Value::Int(hand_fib(*a)),
+        ("sum", [Value::Int(a)]) => Value::Int(hand_sum(*a)),
+        ("is_prime", [Value::Int(a)]) => Value::Int(hand_is_prime(*a)),
+        ("float_sum", [Value::Int(a)]) => Value::Float(hand_float_sum(*a)),
+        ("float_mean", [Value::Int(a), Value::Int(b), Value::Int(c), Value::Int(d)]) => {
+            Value::Float(hand_float_mean(*a, *b, *c, *d))
+        }
+        ("str_len", [Value::Str(a)]) => Value::Int(hand_str_len(a)),
+        ("concat_len", [Value::Str(a), Value::Str(b)]) => Value::Int(hand_concat_len(a, b)),
+        ("arr_total", [Value::Arr(a)]) => Value::Int(hand_arr_total(
+            &a.iter()
+                .map(|v| v.as_int().unwrap_or(0))
+                .collect::<Vec<_>>(),
+        )),
+        ("arr_mean", [Value::Arr(a)]) => Value::Float(hand_arr_mean(
+            &a.iter()
+                .map(|v| v.as_float().unwrap_or(0.0))
+                .collect::<Vec<_>>(),
+        )),
+        ("arr_sum_n", [Value::Int(a)]) => Value::Int(hand_arr_sum_n(*a)),
+        _ => Value::Int(0),
+    }
+}
+
+fn time_hand(name: &str, arg: &[Value], reps: usize) -> u128 {
     let start = Instant::now();
     for _ in 0..reps {
         let _ = hand_call(name, arg);
@@ -164,30 +248,25 @@ fn time_hand(name: &str, arg: &[i64], reps: usize) -> u128 {
     start.elapsed().as_nanos() / reps as u128
 }
 
-fn time_interp(app: &ForgeApp, name: &str, arg: &[i64], reps: usize) -> u128 {
+fn time_interp(app: &ForgeApp, name: &str, arg: &[Value], reps: usize) -> u128 {
     let mut interp = lang::Interp::new(&app.program);
     let start = Instant::now();
     for _ in 0..reps {
-        let _ = interp.call(name, arg);
+        let _ = interp.call_value(name, arg);
     }
     start.elapsed().as_nanos() / reps as u128
 }
 
-fn time_opt(app: &ForgeApp, name: &str, arg: &[i64], reps: usize) -> u128 {
+fn time_opt(app: &ForgeApp, name: &str, arg: &[Value], reps: usize) -> u128 {
     let start = Instant::now();
     for _ in 0..reps {
-        let _ = app.registry.call(name, arg);
+        let _ = app.registry.call_value(name, arg);
     }
     start.elapsed().as_nanos() / reps as u128
 }
 
 fn bench_one(app: &mut ForgeApp, name: &str) -> BenchRow {
-    let bench_arg = match name {
-        "fib" => vec![25],
-        "sum" => vec![10000],
-        "is_prime" => vec![7919],
-        _ => vec![10],
-    };
+    let bench_arg = optimizer::bench_arg_for(name);
     let swapped = app.is_optimized(name);
     let hand = time_hand(name, &bench_arg, 1000);
     if !swapped {
@@ -246,10 +325,21 @@ fn bench_one(app: &mut ForgeApp, name: &str) -> BenchRow {
 }
 
 pub fn bench_all(app: &mut ForgeApp) -> Vec<BenchRow> {
-    ["fib", "sum", "is_prime"]
-        .iter()
-        .map(|n| bench_one(app, n))
-        .collect()
+    [
+        "fib",
+        "sum",
+        "is_prime",
+        "float_sum",
+        "float_mean",
+        "str_len",
+        "concat_len",
+        "arr_total",
+        "arr_mean",
+        "arr_sum_n",
+    ]
+    .iter()
+    .map(|n| bench_one(app, n))
+    .collect()
 }
 
 pub fn bench_json(app: &mut ForgeApp) -> serde_json::Value {
@@ -258,7 +348,7 @@ pub fn bench_json(app: &mut ForgeApp) -> serde_json::Value {
         .iter()
         .map(|r| {
             json!({
-                "function": r.function, "bench_arg": r.bench_arg,
+                "function": r.function, "bench_arg": r.bench_arg.iter().map(value_to_json).collect::<Vec<_>>(),
                 "before_ns_per_call": r.before_ns, "after_ns_per_call": r.after_ns,
                 "hand_ns_per_call": r.hand_ns,
                 "before": fmt_ns(r.before_ns), "after": fmt_ns(r.after_ns),
@@ -273,15 +363,15 @@ pub fn bench_json(app: &mut ForgeApp) -> serde_json::Value {
 
 fn print_bench_table(rows: &[BenchRow]) {
     println!(
-        "{:<10} {:<10} {:>12} {:>12} {:>12} {:>9} {:>10}",
+        "{:<10} {:<22} {:>12} {:>12} {:>12} {:>9} {:>10}",
         "function", "arg", "interpreted", "optimized", "hand-written", "speedup", "opt/hand"
     );
     for r in rows {
         if let Some(err) = &r.error {
             println!(
-                "{:<10} {:<10} {:>12} {:>12} {:>12} {:>9} {:>10}",
+                "{:<10} {:<22} {:>12} {:>12} {:>12} {:>9} {:>10}",
                 r.function,
-                format!("{:?}", r.bench_arg),
+                fmt_args(&r.bench_arg),
                 "n/a",
                 "n/a",
                 fmt_ns(r.hand_ns),
@@ -297,9 +387,9 @@ fn print_bench_table(rows: &[BenchRow]) {
             r.after_ns as f64 / r.hand_ns as f64
         };
         println!(
-            "{:<10} {:<10} {:>12} {:>12} {:>12} {:>8.1}x {:>9.2}x",
+            "{:<10} {:<22} {:>12} {:>12} {:>12} {:>8.1}x {:>9.2}x",
             r.function,
-            format!("{:?}", r.bench_arg),
+            fmt_args(&r.bench_arg),
             fmt_ns(r.before_ns),
             fmt_ns(r.after_ns),
             fmt_ns(r.hand_ns),
@@ -419,12 +509,12 @@ fn run_demo() {
                 rep.tested, rep.mismatches
             );
             println!(
-                "swapped: {}  before={}  after={}  speedup={:.1}x  bench_arg={:?}",
+                "swapped: {}  before={}  after={}  speedup={:.1}x  bench_arg=[{}]",
                 rep.swapped,
                 fmt_ns(rep.before_ns_per_call),
                 fmt_ns(rep.after_ns_per_call),
                 rep.speedup,
-                rep.bench_arg
+                fmt_args(&rep.bench_arg)
             );
             println!("rust source: {}", rep.rust_source_path.display());
             println!("compiled lib: {}", rep.lib_path.display());
@@ -439,11 +529,27 @@ fn run_demo() {
         }
     }
     println!();
+    println!("== 3b. v0.3: float / string / array optimization ==");
+    for fname in ["float_sum", "str_len", "arr_total"] {
+        match app.optimize(fname) {
+            Ok(rep) => {
+                let (v, used_opt) = app
+                    .call_value(fname, &rep.bench_arg)
+                    .unwrap_or((Value::Int(0), false));
+                println!(
+                    "{fname}: proof tested={} mismatches={} swapped={} speedup={:.1}x  {}({}) = {} (optimized={})",
+                    rep.tested, rep.mismatches, rep.swapped, rep.speedup, fname, fmt_args(&rep.bench_arg), v, used_opt
+                );
+            }
+            Err(e) => println!("optimize {fname} failed: {e}"),
+        }
+    }
+    println!();
     println!("== 4. Benchmark: interpreter vs optimized ==");
     let rows = bench_all(&mut app);
     print_bench_table(&rows);
     println!();
-    println!("== 5. MCP + KV + watch (v0.2) ==");
+    println!("== 5. MCP + KV + watch (v0.3) ==");
     println!("Run `forge serve` and send JSON-RPC over stdio.");
     println!("Tools: forge_run, forge_profile, forge_optimize, forge_bench, forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list");
     println!("Try: forge kv set hello world && forge kv get hello && forge kv list");
@@ -618,10 +724,15 @@ fn main() {
                     println!("rust source: {}", rep.rust_source_path.display());
                     println!("lib: {}", rep.lib_path.display());
                     let bench_arg = rep.bench_arg.clone();
-                    let (v, used_opt) = app.call(&function, &bench_arg).unwrap_or((0, false));
+                    let (v, used_opt) = app
+                        .call_value(&function, &bench_arg)
+                        .unwrap_or((Value::Int(0), false));
                     println!(
-                        "after hot-swap, {}({:?}) = {} (optimized={})",
-                        function, bench_arg, v, used_opt
+                        "after hot-swap, {}({}) = {} (optimized={})",
+                        function,
+                        fmt_args(&bench_arg),
+                        v,
+                        used_opt
                     );
                     if !rep.swapped {
                         std::process::exit(2);

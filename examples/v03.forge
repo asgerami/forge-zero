@@ -1,0 +1,15 @@
+# Forge Zero v0.3 demo program: floats, strings, arrays, arity up to 4.
+# Run it with: forge profile --file examples/v03.forge
+#              forge optimize --fn float_sum --file examples/v03.forge
+fn fib(n) = if n < 2 { n } else { fib(n-1) + fib(n-2) }
+fn sum(n) = { let s = 0; let i = 1; while i <= n { s = s + i; i = i + 1; } s }
+fn is_prime(n) = if n < 2 { 0 } else { let d = 2; let p = 1; while d * d <= n { if n % d == 0 { p = 0; } d = d + 1; } p }
+fn gcd(a, b) = if b == 0 { a } else { gcd(b, a % b) }
+fn float_sum(n: int) -> float = { let s = 0.0; let i = 1; while i <= n { s = s + i; i = i + 1; } s }
+fn float_mean(a: int, b: int, c: int, d: int) -> float = (a + b + c + d) / 4.0
+fn add3(a, b, c) = a + b + c
+fn str_len(s: str) -> int = len(s)
+fn concat_len(a: str, b: str) -> int = len(a + b)
+fn arr_total(a: [int]) -> int = sum_arr(a)
+fn arr_mean(a: [float]) -> float = mean_arr(a)
+fn arr_sum_n(n: int) -> int = { let a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]; let s = 0; let i = 0; while i < n { s = s + a[i]; i = i + 1; } s }

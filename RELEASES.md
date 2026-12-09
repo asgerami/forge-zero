@@ -40,7 +40,7 @@ What changed vs v0.1.0 (numbers copied from BENCHMARKS.md, same machine):
 - Persistent file-backed KV: `.forge/kv.json`, `forge kv set/get/list`,
   `forge run --persistent-kv` / `FORGE_PERSISTENT_KV=1`.
 - `forge watch` with auto-optimization (`--once` for a single cycle).
-- Honest benchmarks: `forge bench` now has a hand-written Rust column.
+- Benchmarks: `forge bench` now has a hand-written Rust column.
   fib(25): 283 ms interpreted -> 585 us optimized -> 541 us
   hand-written, speedup 484x, opt/hand 1.08x, proof 1008 inputs,
   0 mismatches. sum(10000): 2206x, opt/hand 0.50x. is_prime(7919):

@@ -4,14 +4,22 @@
 //!
 //! Proof: run the interpreter and the compiled version on >=1000
 //! deterministic inputs (seeded xorshift RNG + edge cases + a few
-//! large spot checks). If ANY output differs, do not swap, log the
-//! failure, keep the interpreter. This is the whole point of Forge
-//! Zero vs a blind rewriter: speed is worthless if it changes answers.
+//! large spot checks). Values compare with exact equality: floats
+//! are deterministic here (integer-valued sums, quarters, means of
+//! .5 fractions), strings and arrays compare element-wise. If ANY
+//! output differs, do not swap, log the failure, keep the
+//! interpreter. This is the whole point of Forge Zero vs a blind
+//! rewriter: speed is worthless if it changes answers.
 //!
-//! Hot-swap: an atomic registry (Mutex<HashMap>) mapping function name
-//! to Interpreted | Optimized. Swapping replaces the entry live; no
-//! process restart. The loaded cdylib is kept alive in the registry
-//! entry so its function pointer stays valid.
+//! Hot-swap: a registry (Mutex<HashMap>) mapping function name to
+//! its compiled implementation. Swapping replaces the entry live;
+//! no process restart. The loaded cdylib is kept alive in the
+//! registry entry so its function pointer stays valid.
+//!
+//! FFI: optimized entry points return Int or Float only (a heap
+//! return would need an out-buffer protocol). String and array
+//! *inputs* are passed as (ptr, len); string/array *operations*
+//! inside the function are ordinary Rust.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,7 +27,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::lang::{gen_rust, Interp, Program};
+use crate::lang::{gen_rust, Interp, Program, Type, Value};
 
 // ---------------------------------------------------------------- RNG (tiny xorshift, no extra dep)
 
@@ -48,8 +56,19 @@ impl XorShift {
 // ---------------------------------------------------------------- Registry
 
 pub enum NativeFn {
-    Unary(unsafe extern "C" fn(i64) -> i64),
-    Binary(unsafe extern "C" fn(i64, i64) -> i64),
+    I1(unsafe extern "C" fn(i64) -> i64),
+    I2(unsafe extern "C" fn(i64, i64) -> i64),
+    I3(unsafe extern "C" fn(i64, i64, i64) -> i64),
+    I4(unsafe extern "C" fn(i64, i64, i64, i64) -> i64),
+    F1(unsafe extern "C" fn(i64) -> f64),
+    F2(unsafe extern "C" fn(i64, i64) -> f64),
+    F3(unsafe extern "C" fn(i64, i64, i64) -> f64),
+    F4(unsafe extern "C" fn(i64, i64, i64, i64) -> f64),
+    S1(unsafe extern "C" fn(*const u8, usize) -> i64),
+    S2(unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> i64),
+    AI1(unsafe extern "C" fn(*const i64, usize) -> i64),
+    AIF1(unsafe extern "C" fn(*const i64, usize) -> f64),
+    AF1(unsafe extern "C" fn(*const f64, usize) -> f64),
 }
 
 // SAFETY: function pointers from a cdylib we compiled ourselves from
@@ -70,8 +89,8 @@ unsafe impl Sync for OptimizedImpl {}
 
 /// The hot-swap registry maps a function name to its compiled
 /// implementation. Absence means "not optimized yet, use the
-/// interpreter". There is no `Interpreted` variant: the interpreter
-/// is the default, the registry only holds the optimized overrides.
+/// interpreter". The interpreter is the default; the registry only
+/// holds the optimized overrides.
 #[derive(Default)]
 pub struct Registry {
     inner: Mutex<HashMap<String, OptimizedImpl>>,
@@ -84,7 +103,6 @@ impl Registry {
     pub fn is_optimized(&self, name: &str) -> bool {
         self.inner.lock().unwrap().contains_key(name)
     }
-    /// Path of the compiled cdylib for an optimized function, if any.
     pub fn lib_path(&self, name: &str) -> Option<PathBuf> {
         self.inner
             .lock()
@@ -92,7 +110,6 @@ impl Registry {
             .get(name)
             .map(|o| o.lib_path.clone())
     }
-    /// (function, cdylib path) for every optimized function, sorted.
     pub fn lib_paths(&self) -> Vec<(String, PathBuf)> {
         let m = self.inner.lock().unwrap();
         let mut v: Vec<(String, PathBuf)> = m
@@ -102,22 +119,141 @@ impl Registry {
         v.sort();
         v
     }
+
+    /// Legacy i64 entry point, for the old int functions.
     pub fn call(&self, name: &str, args: &[i64]) -> Option<Result<i64, String>> {
-        let guard = self.inner.lock().unwrap();
-        match guard.get(name) {
-            Some(o) => {
-                let r = unsafe {
-                    match (&o.func, args) {
-                        (NativeFn::Unary(f), [a]) => Ok(f(*a)),
-                        (NativeFn::Binary(f), [a, b]) => Ok(f(*a, *b)),
-                        _ => Err(format!("optimized {name}: wrong arity for args {args:?}")),
-                    }
-                };
-                Some(r)
-            }
-            None => None,
-        }
+        let vals: Vec<Value> = args.iter().map(|a| Value::Int(*a)).collect();
+        self.call_value(name, &vals)
+            .map(|r| r.and_then(|v| v.as_int()))
     }
+
+    /// Typed entry point. String/array arguments are passed to the
+    /// native function as (ptr, len); the buffers live on this
+    /// stack frame for the duration of the call.
+    pub fn call_value(&self, name: &str, args: &[Value]) -> Option<Result<Value, String>> {
+        let guard = self.inner.lock().unwrap();
+        let o = guard.get(name)?;
+        // Materialise string/array buffers first so their pointers
+        // stay valid for the whole call.
+        let mut str_bufs: Vec<Vec<u8>> = Vec::new();
+        let mut int_bufs: Vec<Vec<i64>> = Vec::new();
+        let mut float_bufs: Vec<Vec<f64>> = Vec::new();
+        for a in args {
+            match a {
+                Value::Str(s) => str_bufs.push(s.as_bytes().to_vec()),
+                Value::Arr(items) => {
+                    let mut ints = Vec::new();
+                    let mut floats = Vec::new();
+                    for el in items {
+                        match el {
+                            Value::Int(n) => {
+                                ints.push(*n);
+                                floats.push(*n as f64);
+                            }
+                            Value::Float(x) => {
+                                ints.push(*x as i64);
+                                floats.push(*x);
+                            }
+                            _ => {}
+                        }
+                    }
+                    int_bufs.push(ints);
+                    float_bufs.push(floats);
+                }
+                _ => {}
+            }
+        }
+        // Walk args in order, consuming one buffer per str/arr arg.
+        let mut si = 0usize;
+        let mut ai = 0usize;
+        let mut int_args: Vec<i64> = Vec::new();
+        let mut float_args: Vec<f64> = Vec::new();
+        let mut str_ptrs: Vec<(*const u8, usize)> = Vec::new();
+        let mut arr_i_ptrs: Vec<(*const i64, usize)> = Vec::new();
+        let mut arr_f_ptrs: Vec<(*const f64, usize)> = Vec::new();
+        for a in args {
+            match a {
+                Value::Int(n) => {
+                    int_args.push(*n);
+                    float_args.push(*n as f64);
+                }
+                Value::Float(x) => {
+                    int_args.push(*x as i64);
+                    float_args.push(*x);
+                }
+                Value::Str(_) => {
+                    let b = &str_bufs[si];
+                    si += 1;
+                    str_ptrs.push((b.as_ptr(), b.len()));
+                }
+                Value::Arr(items) => {
+                    let ib = &int_bufs[ai];
+                    let fb = &float_bufs[ai];
+                    ai += 1;
+                    arr_i_ptrs.push((ib.as_ptr(), items.len()));
+                    arr_f_ptrs.push((fb.as_ptr(), items.len()));
+                }
+            }
+        }
+        let r = unsafe {
+            match &o.func {
+                NativeFn::I1(f) => match int_args.as_slice() {
+                    [a] => Ok(Value::Int(f(*a))),
+                    _ => Err(format!("optimized {name}: wrong arity")),
+                },
+                NativeFn::I2(f) => match int_args.as_slice() {
+                    [a, b] => Ok(Value::Int(f(*a, *b))),
+                    _ => Err(format!("optimized {name}: wrong arity")),
+                },
+                NativeFn::I3(f) => match int_args.as_slice() {
+                    [a, b, c] => Ok(Value::Int(f(*a, *b, *c))),
+                    _ => Err(format!("optimized {name}: wrong arity")),
+                },
+                NativeFn::I4(f) => match int_args.as_slice() {
+                    [a, b, c, d] => Ok(Value::Int(f(*a, *b, *c, *d))),
+                    _ => Err(format!("optimized {name}: wrong arity")),
+                },
+                NativeFn::F1(f) => match int_args.as_slice() {
+                    [a] => Ok(Value::Float(f(*a))),
+                    _ => Err(format!("optimized {name}: wrong arity")),
+                },
+                NativeFn::F2(f) => match int_args.as_slice() {
+                    [a, b] => Ok(Value::Float(f(*a, *b))),
+                    _ => Err(format!("optimized {name}: wrong arity")),
+                },
+                NativeFn::F3(f) => match int_args.as_slice() {
+                    [a, b, c] => Ok(Value::Float(f(*a, *b, *c))),
+                    _ => Err(format!("optimized {name}: wrong arity")),
+                },
+                NativeFn::F4(f) => match int_args.as_slice() {
+                    [a, b, c, d] => Ok(Value::Float(f(*a, *b, *c, *d))),
+                    _ => Err(format!("optimized {name}: wrong arity")),
+                },
+                NativeFn::S1(f) => match str_ptrs.as_slice() {
+                    [(p, l)] => Ok(Value::Int(f(*p, *l))),
+                    _ => Err(format!("optimized {name}: wrong arity")),
+                },
+                NativeFn::S2(f) => match str_ptrs.as_slice() {
+                    [(p1, l1), (p2, l2)] => Ok(Value::Int(f(*p1, *l1, *p2, *l2))),
+                    _ => Err(format!("optimized {name}: wrong arity")),
+                },
+                NativeFn::AI1(f) => match arr_i_ptrs.as_slice() {
+                    [(p, l)] => Ok(Value::Int(f(*p, *l))),
+                    _ => Err(format!("optimized {name}: wrong arity")),
+                },
+                NativeFn::AIF1(f) => match arr_i_ptrs.as_slice() {
+                    [(p, l)] => Ok(Value::Float(f(*p, *l))),
+                    _ => Err(format!("optimized {name}: wrong arity")),
+                },
+                NativeFn::AF1(f) => match arr_f_ptrs.as_slice() {
+                    [(p, l)] => Ok(Value::Float(f(*p, *l))),
+                    _ => Err(format!("optimized {name}: wrong arity")),
+                },
+            }
+        };
+        Some(r)
+    }
+
     fn insert(&self, name: String, imp: OptimizedImpl) {
         self.inner.lock().unwrap().insert(name, imp);
     }
@@ -125,56 +261,197 @@ impl Registry {
 
 // ---------------------------------------------------------------- Proof inputs
 
-/// Deterministic inputs per function. 1000+ inputs, mostly small
-/// (so the slow interpreter finishes in reasonable time) plus edge
-/// cases and a few large spot checks. The large checks are run
-/// separately and counted in the report.
-pub fn proof_inputs(name: &str, arity: usize) -> Vec<Vec<i64>> {
+fn rand_str(rng: &mut XorShift, max_len: usize) -> String {
+    let len = rng.below(max_len as u64 + 1) as usize;
+    let mut s = String::new();
+    for _ in 0..len {
+        let c = (b'a' + (rng.below(3) as u8)) as char;
+        s.push(c);
+    }
+    s
+}
+
+fn rand_int_arr(rng: &mut XorShift, max_len: usize, max_val: i64) -> Vec<Value> {
+    let len = rng.below(max_len as u64 + 1) as usize;
+    (0..len)
+        .map(|_| Value::Int(rng.below(max_val as u64) as i64))
+        .collect()
+}
+
+fn rand_float_arr(rng: &mut XorShift, max_len: usize) -> Vec<Value> {
+    let len = 1 + rng.below(max_len as u64) as usize;
+    (0..len)
+        .map(|_| Value::Float(rng.below(20) as f64 + 0.5))
+        .collect()
+}
+
+/// Deterministic inputs per function, as Values. 1000+ inputs,
+/// mostly small (so the slow interpreter finishes in reasonable
+/// time) plus edge cases; large inputs are spot-checked separately.
+pub fn proof_inputs_value(name: &str, arity: usize) -> Vec<Vec<Value>> {
     let mut rng = XorShift::new(0x1234_5678_9abc_def0);
-    let mut out: Vec<Vec<i64>> = Vec::with_capacity(1005);
-    // edge cases first
-    let edges: &[i64] = &[0, 1, 2, 3, 5, 10];
-    for &e in edges {
-        if arity == 1 {
-            out.push(vec![e]);
-        } else {
-            for &e2 in edges {
-                out.push(vec![e, e2]);
+    let mut out: Vec<Vec<Value>> = Vec::with_capacity(1005);
+    match name {
+        "str_len" => {
+            for s in ["", "a", "hello", "hello forge", "forge zero"] {
+                out.push(vec![Value::Str(s.into())]);
+            }
+            for _ in 0..1000 {
+                out.push(vec![Value::Str(rand_str(&mut rng, 12))]);
             }
         }
-    }
-    // 1000 deterministic pseudo-random inputs, range depends on fn
-    let max = match name {
-        "fib" => 13, // fib is exponential in the interpreter; 0..12 is fast, large values are spot-checked separately
-        "sum" => 200, // loop, cheap per input
-        "is_prime" | "is_prime_from" => 5000,
-        "gcd" => 100,
-        _ => 50,
-    };
-    for _ in 0..1000 {
-        if arity == 1 {
-            out.push(vec![rng.below(max) as i64]);
-        } else {
-            out.push(vec![rng.below(max) as i64, rng.below(max) as i64]);
+        "concat_len" => {
+            for (a, b) in [("", ""), ("hello ", "forge"), ("a", "b")] {
+                out.push(vec![Value::Str(a.into()), Value::Str(b.into())]);
+            }
+            for _ in 0..1000 {
+                out.push(vec![
+                    Value::Str(rand_str(&mut rng, 8)),
+                    Value::Str(rand_str(&mut rng, 8)),
+                ]);
+            }
+        }
+        "arr_total" => {
+            out.push(vec![Value::Arr(vec![])]);
+            out.push(vec![Value::Arr(vec![Value::Int(5)])]);
+            for _ in 0..1000 {
+                out.push(vec![Value::Arr(rand_int_arr(&mut rng, 6, 20))]);
+            }
+        }
+        "arr_mean" => {
+            out.push(vec![Value::Arr(vec![Value::Float(2.5)])]);
+            for _ in 0..1000 {
+                out.push(vec![Value::Arr(rand_float_arr(&mut rng, 6))]);
+            }
+        }
+        "arr_sum_n" => {
+            for e in [0, 1, 2, 5, 10] {
+                out.push(vec![Value::Int(e)]);
+            }
+            for _ in 0..1000 {
+                out.push(vec![Value::Int(rng.below(11) as i64)]);
+            }
+        }
+        "float_mean" => {
+            for _ in 0..1000 {
+                out.push(vec![
+                    Value::Int(rng.below(50) as i64),
+                    Value::Int(rng.below(50) as i64),
+                    Value::Int(rng.below(50) as i64),
+                    Value::Int(rng.below(50) as i64),
+                ]);
+            }
+        }
+        _ => {
+            // Legacy int functions (and float_sum, which takes an int).
+            let max = match name {
+                "fib" => 13,
+                "sum" => 200,
+                "is_prime" | "is_prime_from" => 5000,
+                "gcd" => 100,
+                "float_sum" => 200,
+                _ => 50,
+            };
+            let edges: &[i64] = &[0, 1, 2, 3, 5, 10];
+            for &e in edges {
+                if arity == 1 {
+                    out.push(vec![Value::Int(e)]);
+                } else {
+                    for &e2 in edges {
+                        out.push(vec![Value::Int(e), Value::Int(e2)]);
+                    }
+                }
+            }
+            for _ in 0..1000 {
+                if arity == 1 {
+                    out.push(vec![Value::Int(rng.below(max) as i64)]);
+                } else if arity == 2 {
+                    out.push(vec![
+                        Value::Int(rng.below(max) as i64),
+                        Value::Int(rng.below(max) as i64),
+                    ]);
+                } else if arity == 3 {
+                    out.push(vec![
+                        Value::Int(rng.below(max) as i64),
+                        Value::Int(rng.below(max) as i64),
+                        Value::Int(rng.below(max) as i64),
+                    ]);
+                } else {
+                    out.push(vec![
+                        Value::Int(rng.below(max) as i64),
+                        Value::Int(rng.below(max) as i64),
+                        Value::Int(rng.below(max) as i64),
+                        Value::Int(rng.below(max) as i64),
+                    ]);
+                }
+            }
         }
     }
     out
 }
 
 /// Large spot checks, run in addition to the 1000 small inputs.
-pub fn large_inputs(name: &str) -> Vec<Vec<i64>> {
+pub fn large_inputs(name: &str) -> Vec<Vec<Value>> {
     match name {
-        "fib" => vec![vec![22], vec![25]],
-        "sum" => vec![vec![1000], vec![5000]],
-        "is_prime" => vec![vec![7919], vec![104729]],
-        "gcd" => vec![vec![1071, 462], vec![0, 5], vec![5, 0]],
+        "fib" => vec![vec![Value::Int(22)], vec![Value::Int(25)]],
+        "sum" => vec![vec![Value::Int(1000)], vec![Value::Int(5000)]],
+        "is_prime" => vec![vec![Value::Int(7919)], vec![Value::Int(104729)]],
+        "gcd" => vec![
+            vec![Value::Int(1071), Value::Int(462)],
+            vec![Value::Int(0), Value::Int(5)],
+            vec![Value::Int(5), Value::Int(0)],
+        ],
+        "float_sum" => vec![vec![Value::Int(1000)], vec![Value::Int(5000)]],
+        "float_mean" => vec![vec![
+            Value::Int(100),
+            Value::Int(200),
+            Value::Int(300),
+            Value::Int(400),
+        ]],
+        "str_len" => vec![vec![Value::Str("hello forge zero".into())]],
+        "concat_len" => vec![vec![
+            Value::Str("hello ".into()),
+            Value::Str("forge zero".into()),
+        ]],
+        "arr_total" => vec![vec![Value::Arr((1..=10).map(Value::Int).collect())]],
+        "arr_mean" => vec![vec![Value::Arr(vec![
+            Value::Float(1.5),
+            Value::Float(2.5),
+            Value::Float(3.5),
+            Value::Float(4.5),
+        ])]],
+        "arr_sum_n" => vec![vec![Value::Int(10)]],
         _ => vec![],
     }
 }
 
-/// Pure differential check: does `candidate` agree with `expected`
-/// on every input? Test-only helper: `prove_and_swap` does its own
-/// proof loop inline so it can count large spot checks separately.
+/// Pure differential check on Values (test helper).
+#[cfg(test)]
+pub fn verify_value<F, G>(
+    inputs: &[Vec<Value>],
+    expected: F,
+    candidate: G,
+) -> (usize, Vec<(Vec<Value>, Value, Value)>)
+where
+    F: Fn(&[Value]) -> Result<Value, String>,
+    G: Fn(&[Value]) -> Result<Value, String>,
+{
+    let mut mismatches = Vec::new();
+    for inp in inputs {
+        let e = expected(inp);
+        let c = candidate(inp);
+        match (e, c) {
+            (Ok(a), Ok(b)) if a.exact_eq(&b) => {}
+            (Ok(a), Ok(b)) => mismatches.push((inp.clone(), a, b)),
+            (Err(_), Err(_)) => {}
+            (Ok(a), Err(_)) => mismatches.push((inp.clone(), a, Value::Int(i64::MIN))),
+            (Err(_), Ok(b)) => mismatches.push((inp.clone(), Value::Int(i64::MIN), b)),
+        }
+    }
+    (inputs.len(), mismatches)
+}
+
+/// Legacy i64 differential check (test helper).
 #[cfg(test)]
 pub fn verify<F, G>(
     inputs: &[Vec<i64>],
@@ -213,7 +490,6 @@ pub fn compile_rust_to_cdylib(source: &str, fn_name: &str) -> Result<(PathBuf, P
     let src_path = dir.join(format!("{fn_name}.rs"));
     let lib_path = dir.join(format!("lib{fn_name}.so"));
     std::fs::write(&src_path, source).map_err(|e| format!("write {src_path:?}: {e}"))?;
-    // rustc must be on PATH (it is: we installed it via rustup).
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let out = Command::new(rustc)
         .args([
@@ -240,27 +516,100 @@ pub fn compile_rust_to_cdylib(source: &str, fn_name: &str) -> Result<(PathBuf, P
 
 pub unsafe fn load_cdylib(
     lib_path: &Path,
-    fn_name: &str,
-    arity: usize,
+    def: &crate::lang::FnDef,
 ) -> Result<OptimizedImpl, String> {
     let lib = unsafe { libloading::Library::new(lib_path) }
         .map_err(|e| format!("dlopen {lib_path:?}: {e}"))?;
-    let func = match arity {
-        1 => {
-            let sym_name = format!("forge_{fn_name}_1");
+    let wrapper = def
+        .wrapper_name()
+        .ok_or_else(|| format!("no FFI wrapper for {} (string/array return)", def.name))?;
+    let param_types: Vec<Type> = def.params.iter().map(|p| p.ty.clone()).collect();
+    let func = match (param_types.as_slice(), &def.ret) {
+        ([Type::Int], Type::Int) => {
             let sym: libloading::Symbol<unsafe extern "C" fn(i64) -> i64> =
-                unsafe { lib.get(sym_name.as_bytes()) }
-                    .map_err(|e| format!("dlsym {sym_name}: {e}"))?;
-            NativeFn::Unary(*sym)
+                unsafe { lib.get(wrapper.as_bytes()) }
+                    .map_err(|e| format!("dlsym {wrapper}: {e}"))?;
+            NativeFn::I1(*sym)
         }
-        2 => {
-            let sym_name = format!("forge_{fn_name}_2");
+        ([Type::Int, Type::Int], Type::Int) => {
             let sym: libloading::Symbol<unsafe extern "C" fn(i64, i64) -> i64> =
-                unsafe { lib.get(sym_name.as_bytes()) }
-                    .map_err(|e| format!("dlsym {sym_name}: {e}"))?;
-            NativeFn::Binary(*sym)
+                unsafe { lib.get(wrapper.as_bytes()) }
+                    .map_err(|e| format!("dlsym {wrapper}: {e}"))?;
+            NativeFn::I2(*sym)
         }
-        _ => return Err(format!("unsupported arity {arity} for {fn_name}")),
+        ([Type::Int, Type::Int, Type::Int], Type::Int) => {
+            let sym: libloading::Symbol<unsafe extern "C" fn(i64, i64, i64) -> i64> =
+                unsafe { lib.get(wrapper.as_bytes()) }
+                    .map_err(|e| format!("dlsym {wrapper}: {e}"))?;
+            NativeFn::I3(*sym)
+        }
+        ([Type::Int, Type::Int, Type::Int, Type::Int], Type::Int) => {
+            let sym: libloading::Symbol<unsafe extern "C" fn(i64, i64, i64, i64) -> i64> =
+                unsafe { lib.get(wrapper.as_bytes()) }
+                    .map_err(|e| format!("dlsym {wrapper}: {e}"))?;
+            NativeFn::I4(*sym)
+        }
+        ([Type::Int], Type::Float) => {
+            let sym: libloading::Symbol<unsafe extern "C" fn(i64) -> f64> =
+                unsafe { lib.get(wrapper.as_bytes()) }
+                    .map_err(|e| format!("dlsym {wrapper}: {e}"))?;
+            NativeFn::F1(*sym)
+        }
+        ([Type::Int, Type::Int], Type::Float) => {
+            let sym: libloading::Symbol<unsafe extern "C" fn(i64, i64) -> f64> =
+                unsafe { lib.get(wrapper.as_bytes()) }
+                    .map_err(|e| format!("dlsym {wrapper}: {e}"))?;
+            NativeFn::F2(*sym)
+        }
+        ([Type::Int, Type::Int, Type::Int], Type::Float) => {
+            let sym: libloading::Symbol<unsafe extern "C" fn(i64, i64, i64) -> f64> =
+                unsafe { lib.get(wrapper.as_bytes()) }
+                    .map_err(|e| format!("dlsym {wrapper}: {e}"))?;
+            NativeFn::F3(*sym)
+        }
+        ([Type::Int, Type::Int, Type::Int, Type::Int], Type::Float) => {
+            let sym: libloading::Symbol<unsafe extern "C" fn(i64, i64, i64, i64) -> f64> =
+                unsafe { lib.get(wrapper.as_bytes()) }
+                    .map_err(|e| format!("dlsym {wrapper}: {e}"))?;
+            NativeFn::F4(*sym)
+        }
+        ([Type::Str], Type::Int) => {
+            let sym: libloading::Symbol<unsafe extern "C" fn(*const u8, usize) -> i64> =
+                unsafe { lib.get(wrapper.as_bytes()) }
+                    .map_err(|e| format!("dlsym {wrapper}: {e}"))?;
+            NativeFn::S1(*sym)
+        }
+        ([Type::Str, Type::Str], Type::Int) => {
+            let sym: libloading::Symbol<
+                unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> i64,
+            > = unsafe { lib.get(wrapper.as_bytes()) }
+                .map_err(|e| format!("dlsym {wrapper}: {e}"))?;
+            NativeFn::S2(*sym)
+        }
+        ([Type::Arr(e)], Type::Int) if **e == Type::Int => {
+            let sym: libloading::Symbol<unsafe extern "C" fn(*const i64, usize) -> i64> =
+                unsafe { lib.get(wrapper.as_bytes()) }
+                    .map_err(|e| format!("dlsym {wrapper}: {e}"))?;
+            NativeFn::AI1(*sym)
+        }
+        ([Type::Arr(e)], Type::Float) if **e == Type::Int => {
+            let sym: libloading::Symbol<unsafe extern "C" fn(*const i64, usize) -> f64> =
+                unsafe { lib.get(wrapper.as_bytes()) }
+                    .map_err(|e| format!("dlsym {wrapper}: {e}"))?;
+            NativeFn::AIF1(*sym)
+        }
+        ([Type::Arr(e)], Type::Float) if **e == Type::Float => {
+            let sym: libloading::Symbol<unsafe extern "C" fn(*const f64, usize) -> f64> =
+                unsafe { lib.get(wrapper.as_bytes()) }
+                    .map_err(|e| format!("dlsym {wrapper}: {e}"))?;
+            NativeFn::AF1(*sym)
+        }
+        _ => {
+            return Err(format!(
+                "unsupported optimizer signature for {}: {:?} -> {:?}",
+                def.name, param_types, def.ret
+            ));
+        }
     };
     Ok(OptimizedImpl {
         lib,
@@ -278,35 +627,141 @@ pub struct OptimizeReport {
     pub tested: usize,
     pub large_tested: usize,
     pub mismatches: usize,
-    pub mismatch_examples: Vec<(Vec<i64>, i64, i64)>,
+    pub mismatch_examples: Vec<(Vec<Value>, Value, Value)>,
     pub swapped: bool,
     pub before_ns_per_call: u128,
     pub after_ns_per_call: u128,
     pub speedup: f64,
-    pub bench_arg: Vec<i64>,
+    pub bench_arg: Vec<Value>,
     pub rust_source_path: PathBuf,
     pub lib_path: PathBuf,
 }
 
-fn bench_arg_for(name: &str) -> Vec<i64> {
+pub fn bench_arg_for(name: &str) -> Vec<Value> {
     match name {
-        "fib" => vec![25],
-        "sum" => vec![10000],
-        "is_prime" => vec![7919],
-        "gcd" => vec![1071, 462],
-        _ => vec![10],
+        "fib" => vec![Value::Int(25)],
+        "sum" => vec![Value::Int(10000)],
+        "is_prime" => vec![Value::Int(7919)],
+        "gcd" => vec![Value::Int(1071), Value::Int(462)],
+        "float_sum" => vec![Value::Int(1000)],
+        "float_mean" => vec![
+            Value::Int(10),
+            Value::Int(20),
+            Value::Int(30),
+            Value::Int(40),
+        ],
+        "str_len" => vec![Value::Str("hello forge zero".into())],
+        "concat_len" => vec![Value::Str("hello ".into()), Value::Str("forge".into())],
+        "arr_total" => vec![Value::Arr((1..=10).map(Value::Int).collect())],
+        "arr_mean" => vec![Value::Arr(vec![
+            Value::Float(1.5),
+            Value::Float(2.5),
+            Value::Float(3.5),
+            Value::Float(4.5),
+        ])],
+        "arr_sum_n" => vec![Value::Int(10)],
+        _ => vec![Value::Int(10)],
     }
 }
 
-/// Time `f` over `reps` calls, return ns per call.
-fn time_calls<F: FnMut() -> Result<i64, String>>(mut f: F, reps: usize) -> (u128, i64) {
+fn time_calls<F: FnMut() -> Result<Value, String>>(mut f: F, reps: usize) -> (u128, Value) {
     let start = Instant::now();
-    let mut last = 0;
+    let mut last = Value::Int(0);
     for _ in 0..reps {
-        last = f().unwrap_or(0);
+        last = f().unwrap_or(Value::Int(0));
     }
     let total = start.elapsed().as_nanos();
     (total / reps as u128, last)
+}
+
+/// Call a native function directly (not through the registry lock),
+/// for proof/benchmark timing.
+fn call_native(opt: &OptimizedImpl, args: &[Value]) -> Result<Value, String> {
+    // Reuse the registry's dispatch by building a throwaway registry
+    // is wasteful; instead duplicate the small dispatch here via a
+    // temporary Registry is not possible (insert needs ownership).
+    // So: call through a one-entry registry stored in a local.
+    let reg = Registry::new();
+    // SAFETY: we only read the function pointer; the OptimizedImpl
+    // stays alive in `opt` for the duration of this call, and the
+    // registry below borrows the same pointer without owning the lib.
+    // To avoid double-ownership, we do NOT insert; instead we
+    // dispatch manually on the NativeFn variants.
+    let _ = reg;
+    // Manual dispatch, mirroring Registry::call_value but without
+    // the lock (the caller holds no lock here).
+    let mut str_bufs: Vec<Vec<u8>> = Vec::new();
+    let mut int_bufs: Vec<Vec<i64>> = Vec::new();
+    let mut float_bufs: Vec<Vec<f64>> = Vec::new();
+    for a in args {
+        match a {
+            Value::Str(s) => str_bufs.push(s.as_bytes().to_vec()),
+            Value::Arr(items) => {
+                int_bufs.push(
+                    items
+                        .iter()
+                        .map(|el| match el {
+                            Value::Int(n) => *n,
+                            Value::Float(x) => *x as i64,
+                            _ => 0,
+                        })
+                        .collect(),
+                );
+                float_bufs.push(
+                    items
+                        .iter()
+                        .map(|el| match el {
+                            Value::Int(n) => *n as f64,
+                            Value::Float(x) => *x,
+                            _ => 0.0,
+                        })
+                        .collect(),
+                );
+            }
+            _ => {}
+        }
+    }
+    let mut si = 0usize;
+    let mut ai = 0usize;
+    let mut ints: Vec<i64> = Vec::new();
+    let mut strs: Vec<(*const u8, usize)> = Vec::new();
+    let mut arr_i: Vec<(*const i64, usize)> = Vec::new();
+    let mut arr_f: Vec<(*const f64, usize)> = Vec::new();
+    for a in args {
+        match a {
+            Value::Int(n) => ints.push(*n),
+            Value::Float(x) => ints.push(*x as i64),
+            Value::Str(_) => {
+                let b = &str_bufs[si];
+                si += 1;
+                strs.push((b.as_ptr(), b.len()));
+            }
+            Value::Arr(items) => {
+                let ib = &int_bufs[ai];
+                let fb = &float_bufs[ai];
+                ai += 1;
+                arr_i.push((ib.as_ptr(), items.len()));
+                arr_f.push((fb.as_ptr(), items.len()));
+            }
+        }
+    }
+    unsafe {
+        Ok(match &opt.func {
+            NativeFn::I1(f) => Value::Int(f(ints[0])),
+            NativeFn::I2(f) => Value::Int(f(ints[0], ints[1])),
+            NativeFn::I3(f) => Value::Int(f(ints[0], ints[1], ints[2])),
+            NativeFn::I4(f) => Value::Int(f(ints[0], ints[1], ints[2], ints[3])),
+            NativeFn::F1(f) => Value::Float(f(ints[0])),
+            NativeFn::F2(f) => Value::Float(f(ints[0], ints[1])),
+            NativeFn::F3(f) => Value::Float(f(ints[0], ints[1], ints[2])),
+            NativeFn::F4(f) => Value::Float(f(ints[0], ints[1], ints[2], ints[3])),
+            NativeFn::S1(f) => Value::Int(f(strs[0].0, strs[0].1)),
+            NativeFn::S2(f) => Value::Int(f(strs[0].0, strs[0].1, strs[1].0, strs[1].1)),
+            NativeFn::AI1(f) => Value::Int(f(arr_i[0].0, arr_i[0].1)),
+            NativeFn::AIF1(f) => Value::Float(f(arr_i[0].0, arr_i[0].1)),
+            NativeFn::AF1(f) => Value::Float(f(arr_f[0].0, arr_f[0].1)),
+        })
+    }
 }
 
 pub fn prove_and_swap(
@@ -318,39 +773,33 @@ pub fn prove_and_swap(
         .get(fn_name)
         .ok_or_else(|| format!("unknown function: {fn_name}"))?
         .clone();
-    let arity = def.params.len();
-    if arity != 1 && arity != 2 {
+    if def.wrapper_name().is_none() {
         return Err(format!(
-            "optimizer supports arity 1-2, {fn_name} has {arity}"
+            "optimizer cannot hot-swap {fn_name}: it returns a string/array, which has no C-ABI entry point (see README)"
         ));
     }
+    let arity = def.params.len();
     let source = gen_rust(program);
     let (src_path, lib_path) = compile_rust_to_cdylib(&source, fn_name)?;
-    let mut opt = unsafe { load_cdylib(&lib_path, fn_name, arity)? };
+    let mut opt = unsafe { load_cdylib(&lib_path, &def)? };
     opt.rust_source = source;
 
     // --- proof: interpreter vs compiled, on >=1000 inputs ---
-    let inputs = proof_inputs(fn_name, arity);
+    let inputs = proof_inputs_value(fn_name, arity);
     let large = large_inputs(fn_name);
-    let mut mismatches: Vec<(Vec<i64>, i64, i64)> = Vec::new();
+    let mut mismatches: Vec<(Vec<Value>, Value, Value)> = Vec::new();
     let mut tested = 0usize;
     {
         let mut interp = Interp::new(program);
         for inp in inputs.iter().chain(large.iter()) {
-            let expected = interp.call(fn_name, inp);
-            let got = unsafe {
-                match (&opt.func, inp.as_slice()) {
-                    (NativeFn::Unary(f), [a]) => Ok(f(*a)),
-                    (NativeFn::Binary(f), [a, b]) => Ok(f(*a, *b)),
-                    _ => Err("arity mismatch in proof".to_string()),
-                }
-            };
+            let expected = interp.call_value(fn_name, inp);
+            let got = call_native(&opt, inp);
             match (expected, got) {
-                (Ok(a), Ok(b)) if a == b => {}
+                (Ok(a), Ok(b)) if a.exact_eq(&b) => {}
                 (Ok(a), Ok(b)) => mismatches.push((inp.clone(), a, b)),
                 (Err(_), Err(_)) => {}
-                (Ok(a), Err(_)) => mismatches.push((inp.clone(), a, i64::MIN)),
-                (Err(_), Ok(b)) => mismatches.push((inp.clone(), i64::MIN, b)),
+                (Ok(a), Err(_)) => mismatches.push((inp.clone(), a, Value::Int(i64::MIN))),
+                (Err(_), Ok(b)) => mismatches.push((inp.clone(), Value::Int(i64::MIN), b)),
             }
             tested += 1;
         }
@@ -377,25 +826,11 @@ pub fn prove_and_swap(
     let (before_ns, _) = {
         let mut interp = Interp::new(program);
         let reps = if fn_name == "fib" { 3 } else { 20 };
-        time_calls(|| interp.call(fn_name, &bench_arg), reps)
+        time_calls(|| interp.call_value(fn_name, &bench_arg), reps)
     };
-    // Temporarily install the optimized impl to time it through the registry path.
     let (after_ns, _) = {
-        // time the native fn directly (same code the registry will call)
         let reps = 1000usize;
-        let start = Instant::now();
-        let mut last = 0i64;
-        for _ in 0..reps {
-            last = unsafe {
-                match (&opt.func, bench_arg.as_slice()) {
-                    (NativeFn::Unary(f), [a]) => f(*a),
-                    (NativeFn::Binary(f), [a, b]) => f(*a, *b),
-                    _ => 0,
-                }
-            };
-        }
-        let _ = last;
-        (start.elapsed().as_nanos() / reps as u128, last)
+        time_calls(|| call_native(&opt, &bench_arg), reps)
     };
     let speedup = if after_ns == 0 {
         f64::INFINITY
@@ -461,6 +896,22 @@ mod tests {
     }
 
     #[test]
+    fn proof_rejects_broken_float_and_string_candidates() {
+        let (_t, m) = verify_value(
+            &[vec![Value::Float(2.0)], vec![Value::Float(3.5)]],
+            |a: &[Value]| Ok(Value::Float(a[0].as_float().unwrap() * 2.0)),
+            |a: &[Value]| Ok(Value::Float(a[0].as_float().unwrap() * 2.0 + 0.5)),
+        );
+        assert!(!m.is_empty());
+        let (_t, m) = verify_value(
+            &[vec![Value::Str("hi".into())]],
+            |a: &[Value]| Ok(Value::Int(a[0].as_str().unwrap().len() as i64)),
+            |a: &[Value]| Ok(Value::Int(a[0].as_str().unwrap().len() as i64 + 1)),
+        );
+        assert!(!m.is_empty());
+    }
+
+    #[test]
     fn optimize_fib_swaps_and_matches() {
         let prog = parse_program(crate::lang::DEFAULT_PROGRAM).unwrap();
         let reg = Registry::new();
@@ -472,8 +923,91 @@ mod tests {
         );
         assert!(rep.tested >= 1000, "tested {}", rep.tested);
         assert!(rep.speedup > 5.0, "speedup {} is too low", rep.speedup);
-        // hot-swapped call goes through the registry
         assert_eq!(reg.call("fib", &[10]).unwrap().unwrap(), 55);
         assert_eq!(reg.call("fib", &[20]).unwrap().unwrap(), 6765);
+    }
+
+    #[test]
+    fn optimize_float_sum_swaps_and_matches() {
+        let prog = parse_program(crate::lang::DEFAULT_PROGRAM).unwrap();
+        let reg = Registry::new();
+        let rep = prove_and_swap(&reg, &prog, "float_sum").unwrap();
+        assert!(
+            rep.swapped,
+            "float_sum should swap, mismatches: {:?}",
+            rep.mismatch_examples
+        );
+        assert!(rep.tested >= 1000);
+        let got = reg
+            .call_value("float_sum", &[Value::Int(100)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, Value::Float(5050.0));
+    }
+
+    #[test]
+    fn optimize_str_len_swaps_and_matches() {
+        let prog = parse_program(crate::lang::DEFAULT_PROGRAM).unwrap();
+        let reg = Registry::new();
+        let rep = prove_and_swap(&reg, &prog, "str_len").unwrap();
+        assert!(
+            rep.swapped,
+            "str_len should swap, mismatches: {:?}",
+            rep.mismatch_examples
+        );
+        let got = reg
+            .call_value("str_len", &[Value::Str("hello forge".into())])
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, Value::Int(11));
+    }
+
+    #[test]
+    fn optimize_arr_total_swaps_and_matches() {
+        let prog = parse_program(crate::lang::DEFAULT_PROGRAM).unwrap();
+        let reg = Registry::new();
+        let rep = prove_and_swap(&reg, &prog, "arr_total").unwrap();
+        assert!(
+            rep.swapped,
+            "arr_total should swap, mismatches: {:?}",
+            rep.mismatch_examples
+        );
+        let got = reg
+            .call_value(
+                "arr_total",
+                &[Value::Arr(vec![
+                    Value::Int(1),
+                    Value::Int(2),
+                    Value::Int(3),
+                ])],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, Value::Int(6));
+    }
+
+    #[test]
+    fn optimize_arity_four_float_mean() {
+        let prog = parse_program(crate::lang::DEFAULT_PROGRAM).unwrap();
+        let reg = Registry::new();
+        let rep = prove_and_swap(&reg, &prog, "float_mean").unwrap();
+        assert!(
+            rep.swapped,
+            "float_mean should swap: {:?}",
+            rep.mismatch_examples
+        );
+        let got = reg
+            .call_value(
+                "float_mean",
+                &[
+                    Value::Int(10),
+                    Value::Int(20),
+                    Value::Int(30),
+                    Value::Int(40),
+                ],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, Value::Float(25.0));
     }
 }

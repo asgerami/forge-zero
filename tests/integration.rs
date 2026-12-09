@@ -110,6 +110,10 @@ fn bench_table_has_hand_written_column() {
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(s.contains("hand-written"), "bench output: {s}");
     assert!(s.contains("fib"), "bench output: {s}");
+    assert!(s.contains("float_sum"), "bench output: {s}");
+    assert!(s.contains("str_len"), "bench output: {s}");
+    assert!(s.contains("arr_total"), "bench output: {s}");
+    assert!(s.contains("arr_mean"), "bench output: {s}");
 }
 
 #[test]
@@ -135,4 +139,42 @@ fn mcp_tools_list_via_stdio() {
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(s.contains("forge_run"), "tools/list response: {s}");
     assert!(s.contains("forge_optimize"), "tools/list response: {s}");
+}
+
+#[test]
+fn optimize_float_sum_via_cli() {
+    let bin = forge_bin();
+    assert!(bin.exists(), "forge binary missing at {}", bin.display());
+    let out = Command::new(&bin)
+        .args(["optimize", "--fn", "float_sum"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "optimize float_sum failed: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("swapped: true"), "output: {s}");
+    assert!(s.contains("500500.0"), "output: {s}");
+}
+
+#[test]
+fn optimize_str_len_and_arr_total_via_cli() {
+    let bin = forge_bin();
+    for f in ["str_len", "arr_total"] {
+        let out = Command::new(&bin)
+            .args(["optimize", "--fn", f])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "optimize {f} failed: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("swapped: true"),
+            "optimize {f} did not swap"
+        );
+    }
 }

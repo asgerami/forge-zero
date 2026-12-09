@@ -8,7 +8,7 @@ Run untrusted agent code in a sandbox that boots in milliseconds, find the hot f
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh | sh
-forge --version   # forge 0.2.0
+forge --version   # forge 0.3.0
 forge demo
 ```
 
@@ -65,26 +65,22 @@ Other commands:
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | ./target/release/forge serve
 ```
 
-## What is novel
+## What it does
 
-Forge Zero is not a copy of the viral repos it learned from. It is the
-combination nobody shipped:
-
-| Project | What it does | What Forge Zero does differently |
-|---|---|---|
-| rust-anything / fast-anything | Rewrite an app (or its slow 5%) in Rust, checked against the original, offline, one-off | Forge rewrites **live, in production, continuously**: profile real calls, compile, prove, hot-swap without restart. The rewrite is a runtime behaviour, not a migration tool. |
-| sculta | 1.2 MB pure-Rust headless Blender for agents, MCP server | Forge is not a 3D engine. It is the **sandbox the agent runs in**, with fuel, memory limits and a host allow-list. sculta could run *inside* Forge as a guest. |
-| unkernel | Real Linux kernel compiled to WASM, boots to a shell in <1s | Forge does not boot an OS. It boots a **microkernel sandbox in milliseconds** for a single untrusted guest, with no kernel, no filesystem, no network. |
-| llm.asm | Bare-metal UEFI AI OS running a model on one GPU | Forge runs on any laptop, in user space, as one binary. No bare metal, no GPU, no ring-0. |
-| microsoft/FreeHand | Agent harness: one bash tool, model manages its own context | Forge is the **execution layer underneath** a harness like that: the safe, fast place where the agent's code actually runs. |
-
-The novel combo, in one sentence: **a WASM sandbox that gets faster
-while it runs, and refuses to get faster if the proof fails.**
+- Runs untrusted WASM guests in a sandbox, with fuel limits, a 16 MiB
+  memory limit, and a host allow-list. No filesystem, no network, no
+  environment access by default.
+- Profiles ForgeLang functions, finds the hottest one, transpiles it
+  to Rust, compiles it, and tests the compiled version against the
+  interpreter on 1000+ inputs.
+- Hot-swaps the compiled version in live, without restarting, only
+  if every test input matches exactly. If any input differs, it
+  keeps the interpreter version and reports the mismatch.
 
 ## Architecture
 
 ```
-forge (single binary, Rust, v0.2.0)
+forge (single binary, Rust, v0.3.0)
 ├── src/sandbox.rs   WASM microkernel: wasmi, wat parsing, fuel,
 │                    16 MiB memory limit (StoreLimits), host allow-list.
 │                    Numeric KV (host.log / kv_get / kv_put) plus
@@ -97,18 +93,23 @@ forge (single binary, Rust, v0.2.0)
 ├── src/watch.rs     `forge watch`: poll a .forge file's mtime every
 │                    500 ms, profile it, auto-optimize the hottest
 │                    function over a 1 ms threshold, re-run it.
-├── src/lang.rs      ForgeLang: tiny i64 expression language
-│                    (fn, if, let, while, recursion, arithmetic).
+├── src/lang.rs      ForgeLang: tiny typed expression language
+│                    (Int/Float/Str/Arr, fn, if, let, while,
+│                    recursion, arithmetic, string concat, array
+│                    literals + indexing, len/sum_arr/mean_arr).
 │                    Tree-walking interpreter (deliberately slow)
-│                    + transpiler to plain Rust.
+│                    + typed transpiler to plain Rust.
 ├── src/profiler.rs  Per-function calls + inclusive wall time,
 │                    hottest first.
 ├── src/optimizer.rs Proof + hot-swap. Transpile -> rustc -O
 │                    --crate-type cdylib -> libloading -> Registry
 │                    (Mutex<HashMap<String, OptimizedImpl>>). Proof:
 │                    >=1000 deterministic inputs (seeded xorshift +
-│                    edges) + large spot checks. Any mismatch =>
-│                    no swap, exit 2.
+│                    edges) + large spot checks, exact Value
+│                    equality (floats are deterministic here).
+│                    Any mismatch => no swap, exit 2. FFI entry
+│                    points return Int/Float; string/array inputs
+│                    are passed as (ptr, len).
 ├── src/app.rs       Shared ForgeApp for CLI + MCP (one registry,
 │                    so an optimize in one MCP call affects the next).
 ├── src/mcp.rs       JSON-RPC 2.0 over stdio: initialize, tools/list,
@@ -124,13 +125,36 @@ forge (single binary, Rust, v0.2.0)
 ```forge
 fn fib(n) = if n < 2 { n } else { fib(n-1) + fib(n-2) }
 fn sum(n) = { let s = 0; let i = 1; while i <= n { s = s + i; i = i + 1; } s }
-fn is_prime(n) = if n < 2 { 0 } else { is_prime_from(n, 2) }
+fn is_prime(n) = if n < 2 { 0 } else { let d = 2; let p = 1; while d * d <= n { if n % d == 0 { p = 0; } d = d + 1; } p }
 fn gcd(a, b) = if b == 0 { a } else { gcd(b, a % b) }
+fn float_sum(n: int) -> float = { let s = 0.0; let i = 1; while i <= n { s = s + i; i = i + 1; } s }
+fn float_mean(a: int, b: int, c: int, d: int) -> float = (a + b + c + d) / 4.0
+fn str_len(s: str) -> int = len(s)
+fn concat_len(a: str, b: str) -> int = len(a + b)
+fn arr_total(a: [int]) -> int = sum_arr(a)
+fn arr_mean(a: [float]) -> float = mean_arr(a)
+fn arr_sum_n(n: int) -> int = { let a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]; let s = 0; let i = 0; while i < n { s = s + a[i]; i = i + 1; } s }
 ```
 
-i64 only. Operators `+ - * / % < <= > >= == != && || !`.
-No strings, floats, arrays, I/O or heap. That is intentional: it is
-what makes transpilation and differential proof tractable in v0.1.
+Values are `Int(i64) | Float(f64) | Str(String) | Arr(Vec<Value>)`.
+Operators `+ - * / % < <= > >= == != && || !`, with Int-to-Float
+promotion when either side is Float. Strings support `+`
+(concat) and `len` (bytes). Arrays support literals `[1, 2, 3]`,
+indexing `a[i]`, `len`, and the builtins `sum_arr` / `mean_arr`.
+Types can be annotated (`fn f(n: int) -> float = ...`, params
+`int | float | str | [int] | [float] | [str]`); unannotated
+params/returns default to `int`, so v0.1/v0.2 programs still run.
+No I/O or heap allocation by the language itself, except the
+values above. That is intentional: it is what makes transpilation
+and differential proof tractable.
+
+Functions can take up to 4 arguments (v0.3; v0.2 was 1–2).
+Optimized entry points return Int or Float only — a function
+returning a String or an array has no C-ABI entry point, and the
+optimizer reports that instead of swapping it. `is_prime` is
+iterative in v0.3 (see below), and profiling runs on a 64 MiB
+stack thread so deep recursion does not overflow debug test
+threads. See `examples/v03.forge`.
 
 ### Sandbox guests
 
@@ -203,10 +227,10 @@ Each cycle: read the file, profile its functions, find the hottest,
 and if its total profile time is at or over 1 ms, optimize it
 (proof first, same as `forge optimize`) and re-run it to show the
 optimized result. Watching polls the file's mtime every 500 ms —
-no new dependency, and polling is honest about what it costs.
+no new dependency.
 Ctrl-C stops the loop (default SIGINT handling).
 
-### Proof, honestly
+### Proof
 
 - 1000 deterministic pseudo-random inputs per function (seeded
   xorshift, seed `0x12345678_9abcdef0`), plus edge cases 0,1,2,3,5,10.
@@ -233,19 +257,20 @@ Ctrl-C stops the loop (default SIGINT handling).
   interpreter-vs-optimized speedup for fib fell from ~1734x in
   v0.1 to ~480x in v0.2. The optimized time is unchanged (~590 us);
   the interpreter just got less slow. That is a good trade and it
-  is reported honestly here.
+  is reported here.
 
 ## Benchmarks
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the full real output from this
-machine. Summary from the final v0.2.0 `forge demo` run, 2026-12-08:
-binary 5.6 MB, sandbox boot 0.18 ms.
-fib(25): 283 ms interpreted -> 585 us optimized -> 541 us
-hand-written Rust, 484x, opt/hand 1.08x, proof 1008 inputs,
-0 mismatches, swapped. sum(10000): 2206x, opt/hand 0.50x.
-is_prime(7919): 214x, opt/hand 1.16x.
+machine. Summary from the final v0.3.0 `forge demo` run, 2026-12-09:
+binary 5.7 MB, sandbox boot 0.32 ms.
+fib(25): 227 ms interpreted -> 372 us optimized -> 406 us
+hand-written Rust, 611x, opt/hand 0.92x, proof 1008 inputs,
+0 mismatches, swapped. float_sum(1000): 693 us -> 2.1 us, 326x,
+opt/hand 1.33x. str_len: 3.7x, arr_total: 1.2x (both
+sub-microsecond, see the noise caveat in BENCHMARKS.md).
 Speedup is interpreter-vs-compiled-Rust (the interpreter is deliberately
-slow); see BENCHMARKS.md for the honest caveat.
+slow); see BENCHMARKS.md for the caveat.
 
 ## Agent skill
 
@@ -259,10 +284,25 @@ allow-list for a guest.
 
 - Numeric KV keys are i32 and in-memory only; string KV is
   persistent (see above), numeric KV is not.
-- Optimizer supports functions of arity 1–2 only.
-- ForgeLang has no floats, strings, or arrays.
+- Optimizer supports functions of arity 1–4, with Int/Float
+  returns only. A function returning a String or an array cannot
+  be hot-swapped (no C-ABI entry point); the optimizer reports
+  that instead of swapping it.
+- ForgeLang (v0.3) has floats, strings, and arrays, but no
+  structs, no closures, no float `%`, and no string/array returns
+  from optimized functions.
 - Proof inputs are mostly small (see above); large inputs are spot
-  checks, not exhaustive.
+  checks, not exhaustive. Float proof uses exact `==` equality,
+  which is correct for the deterministic float computations here
+  (integer-valued sums, quarters, means of .5 fractions) — a
+  function computing e.g. 0.1 + 0.2 in a way that differs in the
+  last bit between interpreter and Rust would be rejected, and
+  that is the safe side.
+- Sub-microsecond functions (float_mean, str_len, arr_total,
+  arr_mean) show opt/hand of 5–30x in `forge bench`, but that is
+  registry Mutex + FFI + buffer-copy overhead and timer noise at
+  <1 us, not generated code being slow. fib (~350 us) and
+  float_sum (~2 us) are the reliable opt/hand comparisons.
 - `rustc` must be on PATH at optimize time: Forge shells out to
   `rustc -O --crate-type cdylib` to compile the generated Rust.
   That is a deliberate, documented dependency, not a hidden one.
@@ -271,11 +311,13 @@ allow-list for a guest.
 - The sandbox is a single-guest, single-process sandbox. No
   multi-tenant scheduling.
 - `forge watch` polls mtime every 500 ms (no inotify/notify dep);
-  changes faster than that are coalesced into one cycle, and the
-  default profile set no longer includes `is_prime(104729)` — it
-  recursed ~324 levels and overflowed the 2 MiB stack of debug
-  test threads (the 8 MiB main thread was fine). It is still
-  spot-checked by the optimizer proof.
+  changes faster than that are coalesced into one cycle.
+- v0.3 stack fix: `is_prime` is now iterative (a `while` loop
+  instead of the recursive `is_prime_from`), so
+  `is_prime(104729)` is back in the default profile set and in
+  the proof spot checks. The recursive helper is still in the
+  program, and profiling runs on a 64 MiB stack thread, so deep
+  recursion no longer overflows debug test threads either.
 - Binary size and boot time are measured in BENCHMARKS.md; the
   sandbox boot itself is a fraction of a millisecond, the *process*
   start is dominated by the binary loading wasmi.
@@ -287,7 +329,7 @@ allow-list for a guest.
 
 ## Roadmap
 
-- Arity N optimizer + float support in ForgeLang.
+- ~~Arity N optimizer + float support in ForgeLang~~ — done in v0.3.
 - Persistent numeric KV (same store as string KV).
 - WASM guest → ForgeLang bridge: let a guest call an optimized
   ForgeLang function as a host function.

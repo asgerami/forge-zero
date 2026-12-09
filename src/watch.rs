@@ -9,6 +9,7 @@
 use std::time::{Duration, SystemTime};
 
 use crate::app::ForgeApp;
+use crate::lang::Value;
 use crate::optimizer::fmt_ns;
 
 /// Total profile time a function must reach before it is
@@ -21,18 +22,12 @@ pub struct WatchReport {
     pub hottest_total_ns: u128,
     pub swapped: bool,
     pub speedup: f64,
-    pub result: Option<i64>,
+    pub result: Option<Value>,
     pub optimized: bool,
 }
 
-fn bench_arg_for(name: &str) -> Vec<i64> {
-    match name {
-        "fib" => vec![25],
-        "sum" => vec![10000],
-        "is_prime" => vec![7919],
-        "gcd" => vec![1071, 462],
-        _ => vec![10],
-    }
+fn bench_arg_for(name: &str) -> Vec<Value> {
+    crate::optimizer::bench_arg_for(name)
 }
 
 /// One profile -> (maybe) optimize -> re-run cycle for `path`.
@@ -42,14 +37,18 @@ pub fn watch_once(path: &str, threshold_ns: u128) -> Result<WatchReport, String>
     let app = ForgeApp::from_source(&src);
 
     // Profile the functions this program actually defines.
-    let mut calls: Vec<(String, Vec<i64>)> = ForgeApp::default_profile_calls()
+    let mut calls: Vec<(String, Vec<Value>)> = ForgeApp::default_profile_calls()
         .into_iter()
         .filter(|(n, _)| app.program.get(n).is_some())
         .collect();
     for name in app.program.names() {
         if !calls.iter().any(|(n, _)| n == &name) {
             let arity = app.program.get(&name).map(|f| f.params.len()).unwrap_or(1);
-            let arg = if arity == 2 { vec![10, 6] } else { vec![10] };
+            let arg = if arity == 2 {
+                vec![Value::Int(10), Value::Int(6)]
+            } else {
+                vec![Value::Int(10)]
+            };
             calls.push((name, arg));
         }
     }
@@ -91,8 +90,11 @@ pub fn watch_once(path: &str, threshold_ns: u128) -> Result<WatchReport, String>
         rep.tested, rep.mismatches, rep.swapped, rep.speedup
     );
     let bench_arg = bench_arg_for(hottest);
-    let (value, used_opt) = app.call(hottest, &bench_arg)?;
-    println!("watch: after hot-swap, {hottest}({bench_arg:?}) = {value} (optimized={used_opt})");
+    let (value, used_opt) = app.call_value(hottest, &bench_arg)?;
+    println!(
+        "watch: after hot-swap, {hottest}({}) = {value} (optimized={used_opt})",
+        crate::fmt_args(&bench_arg)
+    );
     Ok(WatchReport {
         function: Some(hottest.clone()),
         hottest_total_ns: stat.total_ns,
@@ -137,7 +139,7 @@ mod tests {
         assert_eq!(rep.function.as_deref(), Some("fib"));
         assert!(rep.swapped, "fib should auto-optimize");
         assert!(rep.speedup > 5.0, "speedup {}", rep.speedup);
-        assert_eq!(rep.result, Some(75025));
+        assert_eq!(rep.result, Some(Value::Int(75025)));
         assert!(rep.optimized);
         let _ = std::fs::remove_file(&path);
     }

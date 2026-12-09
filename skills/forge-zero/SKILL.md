@@ -5,7 +5,7 @@ make a hot function faster without changing what it computes.
 
 ## What it is
 
-Forge Zero is a single local binary (`forge`, v0.2.0). It has three
+Forge Zero is a single local binary (`forge`, v0.3.0). It has three
 halves:
 
 1. A WASM microkernel sandbox (wasmi, pure Rust). Guests run with
@@ -14,7 +14,8 @@ halves:
    `host.kv_put` (numeric, in-memory, per-guest), plus string I/O
    (`host.log_str`, `host.kv_put_str`, `host.kv_get_str`) and a
    `main_str` string return (see below).
-2. A self-optimizer for ForgeLang, a tiny i64 expression language.
+2. A self-optimizer for ForgeLang, a tiny typed expression language
+   (Int/Float/Str/Arr, up to 4 args, typed annotations).
    It profiles functions, transpiles hot ones to Rust, compiles them
    with `rustc -O` to a cdylib, proves them by differential testing
    on 1000+ inputs, and only then hot-swaps them in live.
@@ -28,7 +29,7 @@ No Rust needed for install or for most commands:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh | sh
-forge --version   # forge 0.2.0
+forge --version   # forge 0.3.0
 ```
 
 Installs to `$HOME/.local/bin` (no sudo). Windows: download
@@ -46,6 +47,8 @@ Build from source instead: `cargo build --release -j1`, then
 - Run a string guest: `forge run examples/hello_str.wat`
 - Find the hot function: `forge profile`
 - Make it fast, with proof: `forge optimize --fn fib`
+- Float / string / array functions, with proof: `forge optimize --fn float_sum`, `--fn str_len`, `--fn arr_total`, `--fn float_mean` (4 args), `--fn arr_mean`
+- v0.3 demo program: `forge profile --file examples/v03.forge`, `forge optimize --fn float_sum --file examples/v03.forge`
 - See the whole story: `forge demo`
 - Compare against hand-written Rust: `forge bench`
 - Remember a string across runs: `forge kv set hello world`,
