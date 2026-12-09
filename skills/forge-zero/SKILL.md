@@ -22,6 +22,24 @@ halves:
    `$FORGE_KV_PATH`) and `forge watch`, which polls a ForgeLang
    file and auto-optimizes hot functions on change.
 
+## Install
+
+No Rust needed for install or for most commands:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh | sh
+forge --version   # forge 0.2.0
+```
+
+Installs to `$HOME/.local/bin` (no sudo). Windows: download
+`forge-windows-x86_64.zip` from GitHub Releases and put `forge.exe`
+on PATH. `forge optimize` / `forge watch` still need `rustc` on PATH
+at optimize time; `forge run`, `forge demo`, `forge bench`, `forge kv`,
+and `forge serve` do not. To test the installer without a real
+release: `sh install.sh --from-file ./forge-linux-x86_64.tar.gz`.
+Build from source instead: `cargo build --release -j1`, then
+`./target/release/forge demo`. Release notes: `RELEASES.md`.
+
 ## When to use it
 
 - Run a `.wat` / `.wasm` guest you do not trust: `forge run examples/hello.wat`

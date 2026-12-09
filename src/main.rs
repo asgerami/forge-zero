@@ -97,6 +97,9 @@ pub struct BenchRow {
     pub speedup: f64,
     pub swapped: bool,
     pub tested: usize,
+    /// Set when optimization could not run at all (e.g. rustc missing),
+    /// so before/after are meaningless and must not be printed as 0 ns.
+    pub error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -199,10 +202,14 @@ fn bench_one(app: &mut ForgeApp, name: &str) -> BenchRow {
                     speedup: rep.speedup,
                     swapped: rep.swapped,
                     tested: rep.tested,
+                    error: None,
                 };
             }
             Err(e) => {
                 eprintln!("optimize {name} failed: {e}");
+                if e.contains("rustc") {
+                    eprintln!("hint: self-optimization needs rustc on PATH (install Rust); sandbox, profiler and hand-written bench still work");
+                }
                 return BenchRow {
                     function: name.to_string(),
                     bench_arg,
@@ -212,6 +219,7 @@ fn bench_one(app: &mut ForgeApp, name: &str) -> BenchRow {
                     speedup: 0.0,
                     swapped: false,
                     tested: 0,
+                    error: Some(e),
                 };
             }
         }
@@ -233,6 +241,7 @@ fn bench_one(app: &mut ForgeApp, name: &str) -> BenchRow {
         speedup,
         swapped,
         tested: 0,
+        error: None,
     }
 }
 
@@ -255,7 +264,7 @@ pub fn bench_json(app: &mut ForgeApp) -> serde_json::Value {
                 "before": fmt_ns(r.before_ns), "after": fmt_ns(r.after_ns),
                 "hand_written": fmt_ns(r.hand_ns),
                 "opt_vs_hand": if r.hand_ns == 0 { 0.0 } else { r.after_ns as f64 / r.hand_ns as f64 },
-                "speedup": r.speedup, "swapped": r.swapped, "proof_tested": r.tested,
+                "speedup": r.speedup, "swapped": r.swapped, "proof_tested": r.tested, "error": r.error,
             })
         })
         .collect();
@@ -268,6 +277,20 @@ fn print_bench_table(rows: &[BenchRow]) {
         "function", "arg", "interpreted", "optimized", "hand-written", "speedup", "opt/hand"
     );
     for r in rows {
+        if let Some(err) = &r.error {
+            println!(
+                "{:<10} {:<10} {:>12} {:>12} {:>12} {:>9} {:>10}",
+                r.function,
+                format!("{:?}", r.bench_arg),
+                "n/a",
+                "n/a",
+                fmt_ns(r.hand_ns),
+                "n/a",
+                "n/a"
+            );
+            println!("  optimized unavailable for {}: {}", r.function, err);
+            continue;
+        }
         let opt_vs_hand = if r.hand_ns == 0 {
             f64::NAN
         } else {
@@ -285,6 +308,9 @@ fn print_bench_table(rows: &[BenchRow]) {
         );
     }
     println!("hand-written = same algorithm, written by hand in Rust. opt/hand near 1.0 means the generated code is as fast as hand-written Rust.");
+    if rows.iter().any(|r| r.error.is_some()) {
+        println!("note: optimized column is n/a when self-optimization cannot run (e.g. rustc not on PATH). Install Rust to enable `forge optimize`; sandbox, profiler and hand-written bench still work.");
+    }
 }
 
 fn load_app(file: &Option<String>) -> ForgeApp {
@@ -405,7 +431,12 @@ fn run_demo() {
             let (v, used_opt) = app.call("fib", &[25]).unwrap();
             println!("after hot-swap, fib(25) = {v} (optimized={used_opt})");
         }
-        Err(e) => println!("optimize fib failed: {e}"),
+        Err(e) => {
+            println!("optimize fib failed: {e}");
+            if e.contains("rustc") {
+                println!("hint: self-optimization needs rustc on PATH (install Rust); sandbox, profiler and hand-written bench still work");
+            }
+        }
     }
     println!();
     println!("== 4. Benchmark: interpreter vs optimized ==");

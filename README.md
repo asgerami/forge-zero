@@ -4,7 +4,36 @@
 
 Run untrusted agent code in a sandbox that boots in milliseconds, find the hot function, rewrite it to Rust, prove the rewrite is identical on 1000+ inputs, and only then hot-swap it live — without restarting anything.
 
-## Quickstart
+## Install (no Rust needed)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh | sh
+forge --version   # forge 0.2.0
+forge demo
+```
+
+That detects Linux/macOS + x86_64/arm64, downloads the matching
+prebuilt binary from the latest GitHub Release (falling back to
+v0.2.0 if the Releases API is unreachable), and installs to
+`$HOME/.local/bin` — no sudo, no Rust. If that directory is not on
+your PATH, the script prints the `export PATH=...` line to add.
+
+Manual download instead: get the asset for your platform from
+[Releases](https://github.com/asgerami/forge-zero/releases) and put
+`forge` (or `forge.exe` on Windows) on your PATH.
+
+- `forge-linux-x86_64.tar.gz` — Linux x86_64
+- `forge-macos-arm64.tar.gz` — macOS Apple Silicon
+- `forge-windows-x86_64.zip` — Windows x86_64 (`forge.exe` inside)
+
+Release notes and asset names are in [RELEASES.md](RELEASES.md).
+Note: optimizing still shells out to `rustc` at optimize time, so
+`forge optimize` / `forge watch` need Rust installed; `forge run`,
+`forge demo`, `forge bench`, `forge kv`, and `forge serve` do not.
+
+## Build from source
+
+### Quickstart
 
 ```bash
 # Install Rust (minimal profile)
