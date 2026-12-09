@@ -22,7 +22,10 @@ impl ForgeApp {
             eprintln!("warning: failed to parse program ({e}), using default");
             parse_program(DEFAULT_PROGRAM).unwrap()
         });
-        Self { program, registry: Registry::new() }
+        Self {
+            program,
+            registry: Registry::new(),
+        }
     }
 
     pub fn list_functions(&self) -> Vec<(String, usize)> {
@@ -64,7 +67,11 @@ impl ForgeApp {
             ("sum".into(), vec![5000]),
             ("sum".into(), vec![5000]),
             ("is_prime".into(), vec![7919]),
-            ("is_prime".into(), vec![104729]),
+            // Note: is_prime(104729) is NOT profiled here. It recurses
+            // ~324 levels deep in is_prime_from, and in debug builds
+            // that overflows the 2 MiB stack of test threads (the main
+            // thread's 8 MiB is fine). It is still spot-checked by the
+            // optimizer proof (see optimizer::large_inputs).
             ("gcd".into(), vec![1071, 462]),
         ]
     }

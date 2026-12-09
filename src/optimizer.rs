@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::lang::{gen_rust, Interp, Program};
 
@@ -68,14 +68,13 @@ pub struct OptimizedImpl {
 unsafe impl Send for OptimizedImpl {}
 unsafe impl Sync for OptimizedImpl {}
 
-pub enum FnImpl {
-    Interpreted,
-    Optimized(OptimizedImpl),
-}
-
+/// The hot-swap registry maps a function name to its compiled
+/// implementation. Absence means "not optimized yet, use the
+/// interpreter". There is no `Interpreted` variant: the interpreter
+/// is the default, the registry only holds the optimized overrides.
 #[derive(Default)]
 pub struct Registry {
-    inner: Mutex<HashMap<String, FnImpl>>,
+    inner: Mutex<HashMap<String, OptimizedImpl>>,
 }
 
 impl Registry {
@@ -83,12 +82,30 @@ impl Registry {
         Self::default()
     }
     pub fn is_optimized(&self, name: &str) -> bool {
-        matches!(self.inner.lock().unwrap().get(name), Some(FnImpl::Optimized(_)))
+        self.inner.lock().unwrap().contains_key(name)
+    }
+    /// Path of the compiled cdylib for an optimized function, if any.
+    pub fn lib_path(&self, name: &str) -> Option<PathBuf> {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|o| o.lib_path.clone())
+    }
+    /// (function, cdylib path) for every optimized function, sorted.
+    pub fn lib_paths(&self) -> Vec<(String, PathBuf)> {
+        let m = self.inner.lock().unwrap();
+        let mut v: Vec<(String, PathBuf)> = m
+            .iter()
+            .map(|(n, o)| (n.clone(), o.lib_path.clone()))
+            .collect();
+        v.sort();
+        v
     }
     pub fn call(&self, name: &str, args: &[i64]) -> Option<Result<i64, String>> {
         let guard = self.inner.lock().unwrap();
         match guard.get(name) {
-            Some(FnImpl::Optimized(o)) => {
+            Some(o) => {
                 let r = unsafe {
                     match (&o.func, args) {
                         (NativeFn::Unary(f), [a]) => Ok(f(*a)),
@@ -98,10 +115,10 @@ impl Registry {
                 };
                 Some(r)
             }
-            _ => None,
+            None => None,
         }
     }
-    fn insert(&self, name: String, imp: FnImpl) {
+    fn insert(&self, name: String, imp: OptimizedImpl) {
         self.inner.lock().unwrap().insert(name, imp);
     }
 }
@@ -128,8 +145,8 @@ pub fn proof_inputs(name: &str, arity: usize) -> Vec<Vec<i64>> {
     }
     // 1000 deterministic pseudo-random inputs, range depends on fn
     let max = match name {
-        "fib" => 13,      // fib is exponential in the interpreter; 0..12 is fast, large values are spot-checked separately
-        "sum" => 200,     // loop, cheap per input
+        "fib" => 13, // fib is exponential in the interpreter; 0..12 is fast, large values are spot-checked separately
+        "sum" => 200, // loop, cheap per input
         "is_prime" | "is_prime_from" => 5000,
         "gcd" => 100,
         _ => 50,
@@ -156,8 +173,14 @@ pub fn large_inputs(name: &str) -> Vec<Vec<i64>> {
 }
 
 /// Pure differential check: does `candidate` agree with `expected`
-/// on every input? Used by tests and by prove_and_swap.
-pub fn verify<F, G>(inputs: &[Vec<i64>], expected: F, candidate: G) -> (usize, Vec<(Vec<i64>, i64, i64)>)
+/// on every input? Test-only helper: `prove_and_swap` does its own
+/// proof loop inline so it can count large spot checks separately.
+#[cfg(test)]
+pub fn verify<F, G>(
+    inputs: &[Vec<i64>],
+    expected: F,
+    candidate: G,
+) -> (usize, Vec<(Vec<i64>, i64, i64)>)
 where
     F: Fn(&[i64]) -> Result<i64, String>,
     G: Fn(&[i64]) -> Result<i64, String>,
@@ -193,7 +216,13 @@ pub fn compile_rust_to_cdylib(source: &str, fn_name: &str) -> Result<(PathBuf, P
     // rustc must be on PATH (it is: we installed it via rustup).
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let out = Command::new(rustc)
-        .args(["-O", "--crate-type", "cdylib", "--crate-name", &format!("forge_{fn_name}")])
+        .args([
+            "-O",
+            "--crate-type",
+            "cdylib",
+            "--crate-name",
+            &format!("forge_{fn_name}"),
+        ])
         .arg("-o")
         .arg(&lib_path)
         .arg(&src_path)
@@ -209,29 +238,36 @@ pub fn compile_rust_to_cdylib(source: &str, fn_name: &str) -> Result<(PathBuf, P
     Ok((src_path, lib_path))
 }
 
-pub unsafe fn load_cdylib(lib_path: &Path, fn_name: &str, arity: usize) -> Result<OptimizedImpl, String> {
+pub unsafe fn load_cdylib(
+    lib_path: &Path,
+    fn_name: &str,
+    arity: usize,
+) -> Result<OptimizedImpl, String> {
     let lib = unsafe { libloading::Library::new(lib_path) }
         .map_err(|e| format!("dlopen {lib_path:?}: {e}"))?;
     let func = match arity {
         1 => {
             let sym_name = format!("forge_{fn_name}_1");
-            let sym: libloading::Symbol<unsafe extern "C" fn(i64) -> i64> = unsafe {
-                lib.get(sym_name.as_bytes())
-            }
-            .map_err(|e| format!("dlsym {sym_name}: {e}"))?;
+            let sym: libloading::Symbol<unsafe extern "C" fn(i64) -> i64> =
+                unsafe { lib.get(sym_name.as_bytes()) }
+                    .map_err(|e| format!("dlsym {sym_name}: {e}"))?;
             NativeFn::Unary(*sym)
         }
         2 => {
             let sym_name = format!("forge_{fn_name}_2");
-            let sym: libloading::Symbol<unsafe extern "C" fn(i64, i64) -> i64> = unsafe {
-                lib.get(sym_name.as_bytes())
-            }
-            .map_err(|e| format!("dlsym {sym_name}: {e}"))?;
+            let sym: libloading::Symbol<unsafe extern "C" fn(i64, i64) -> i64> =
+                unsafe { lib.get(sym_name.as_bytes()) }
+                    .map_err(|e| format!("dlsym {sym_name}: {e}"))?;
             NativeFn::Binary(*sym)
         }
         _ => return Err(format!("unsupported arity {arity} for {fn_name}")),
     };
-    Ok(OptimizedImpl { lib, func, lib_path: lib_path.to_path_buf(), rust_source: String::new() })
+    Ok(OptimizedImpl {
+        lib,
+        func,
+        lib_path: lib_path.to_path_buf(),
+        rust_source: String::new(),
+    })
 }
 
 // ---------------------------------------------------------------- Optimize report
@@ -284,7 +320,9 @@ pub fn prove_and_swap(
         .clone();
     let arity = def.params.len();
     if arity != 1 && arity != 2 {
-        return Err(format!("optimizer supports arity 1-2, {fn_name} has {arity}"));
+        return Err(format!(
+            "optimizer supports arity 1-2, {fn_name} has {arity}"
+        ));
     }
     let source = gen_rust(program);
     let (src_path, lib_path) = compile_rust_to_cdylib(&source, fn_name)?;
@@ -365,7 +403,7 @@ pub fn prove_and_swap(
         before_ns as f64 / after_ns as f64
     };
 
-    registry.insert(fn_name.to_string(), FnImpl::Optimized(opt));
+    registry.insert(fn_name.to_string(), opt);
 
     Ok(OptimizeReport {
         function: fn_name.to_string(),
@@ -395,9 +433,6 @@ pub fn fmt_ns(ns: u128) -> String {
         format!("{:.2} s", ns as f64 / 1_000_000_000.0)
     }
 }
-
-#[allow(dead_code)]
-pub fn _unused(_d: Duration) {}
 
 #[cfg(test)]
 mod tests {
@@ -430,7 +465,11 @@ mod tests {
         let prog = parse_program(crate::lang::DEFAULT_PROGRAM).unwrap();
         let reg = Registry::new();
         let rep = prove_and_swap(&reg, &prog, "fib").unwrap();
-        assert!(rep.swapped, "fib should swap, mismatches: {:?}", rep.mismatch_examples);
+        assert!(
+            rep.swapped,
+            "fib should swap, mismatches: {:?}",
+            rep.mismatch_examples
+        );
         assert!(rep.tested >= 1000, "tested {}", rep.tested);
         assert!(rep.speedup > 5.0, "speedup {} is too low", rep.speedup);
         // hot-swapped call goes through the registry

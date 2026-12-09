@@ -42,7 +42,7 @@ pub enum Stmt {
     Let(String, Expr),
     Assign(String, Expr),
     While(Expr, Box<Expr>),
-    ExprStmt(Expr),
+    Expr(Expr),
 }
 
 #[derive(Debug, Clone)]
@@ -407,7 +407,7 @@ impl Parser {
             let e = self.parse_expr();
             if self.is_sym(";") {
                 self.next();
-                stmts.push(Stmt::ExprStmt(e));
+                stmts.push(Stmt::Expr(e));
                 continue;
             }
             // no semicolon: this is the tail expression
@@ -437,15 +437,25 @@ pub struct Interp<'a> {
 
 impl<'a> Interp<'a> {
     pub fn new(program: &'a Program) -> Self {
-        Self { program, profiler: Profiler::new(), depth: 0 }
+        Self {
+            program,
+            profiler: Profiler::new(),
+            depth: 0,
+        }
     }
 
     pub fn call(&mut self, name: &str, args: &[i64]) -> Result<i64, String> {
+        // Borrow the definition with lifetime 'a (it lives in the
+        // Program, not in this Interp), instead of cloning the whole
+        // AST on every call. The clone used to sit on the stack of
+        // every recursive frame, which overflowed the 2 MiB stack of
+        // test threads in debug builds on deep recursion
+        // (is_prime_from, ~324 levels). Borrowing also makes the
+        // interpreter measurably faster.
         let def = self
             .program
             .get(name)
-            .ok_or_else(|| format!("unknown function: {name}"))?
-            .clone();
+            .ok_or_else(|| format!("unknown function: {name}"))?;
         if def.params.len() != args.len() {
             return Err(format!(
                 "{} expects {} args, got {}",
@@ -463,8 +473,7 @@ impl<'a> Interp<'a> {
         for (p, a) in def.params.iter().zip(args.iter()) {
             env[0].insert(p.clone(), *a);
         }
-        let body = def.body.clone();
-        let r = self.eval(&body, &mut env);
+        let r = self.eval(&def.body, &mut env);
         self.depth -= 1;
         let elapsed = start.elapsed();
         self.profiler.record(name, elapsed);
@@ -480,7 +489,7 @@ impl<'a> Interp<'a> {
         Err(format!("unknown variable: {name}"))
     }
 
-    fn assign(env: &mut Vec<HashMap<String, i64>>, name: &str, v: i64) {
+    fn assign(env: &mut [HashMap<String, i64>], name: &str, v: i64) {
         for scope in env.iter_mut().rev() {
             if scope.contains_key(name) {
                 scope.insert(name.to_string(), v);
@@ -568,7 +577,6 @@ impl<'a> Interp<'a> {
             }
             Expr::Block(stmts, tail) => {
                 env.push(HashMap::new());
-                let result;
                 for s in stmts {
                     match s {
                         Stmt::Let(name, e) => {
@@ -581,21 +589,19 @@ impl<'a> Interp<'a> {
                             let v = self.eval(e, env)?;
                             Self::assign(env, name, v);
                         }
-                        Stmt::While(cond, body) => {
-                            loop {
-                                let cv = self.eval(cond, env)?;
-                                if cv == 0 {
-                                    break;
-                                }
-                                self.eval(body, env)?;
+                        Stmt::While(cond, body) => loop {
+                            let cv = self.eval(cond, env)?;
+                            if cv == 0 {
+                                break;
                             }
-                        }
-                        Stmt::ExprStmt(e) => {
+                            self.eval(body, env)?;
+                        },
+                        Stmt::Expr(e) => {
                             self.eval(e, env)?;
                         }
                     }
                 }
-                result = self.eval(tail, env);
+                let result = self.eval(tail, env);
                 env.pop();
                 result
             }
@@ -716,10 +722,18 @@ fn gen_expr(e: &Expr) -> String {
                                 let mut bs = String::from("{ ");
                                 for st in stmts {
                                     match st {
-                                        Stmt::Let(n, e) => bs.push_str(&format!("let mut {n} = {}; ", gen_expr(e))),
-                                        Stmt::Assign(n, e) => bs.push_str(&format!("{n} = {}; ", gen_expr(e))),
-                                        Stmt::While(c2, b2) => bs.push_str(&format!("while ({} != 0) {{ {}; }} ", gen_expr(c2), gen_expr(b2))),
-                                        Stmt::ExprStmt(e) => bs.push_str(&format!("{}; ", gen_expr(e))),
+                                        Stmt::Let(n, e) => {
+                                            bs.push_str(&format!("let mut {n} = {}; ", gen_expr(e)))
+                                        }
+                                        Stmt::Assign(n, e) => {
+                                            bs.push_str(&format!("{n} = {}; ", gen_expr(e)))
+                                        }
+                                        Stmt::While(c2, b2) => bs.push_str(&format!(
+                                            "while ({} != 0) {{ {}; }} ",
+                                            gen_expr(c2),
+                                            gen_expr(b2)
+                                        )),
+                                        Stmt::Expr(e) => bs.push_str(&format!("{}; ", gen_expr(e))),
                                     }
                                 }
                                 bs.push_str(&format!("{}; }}", gen_expr(tail)));
@@ -729,7 +743,7 @@ fn gen_expr(e: &Expr) -> String {
                         };
                         s.push_str(&format!("while ({} != 0) {} ", gen_expr(c), body))
                     }
-                    Stmt::ExprStmt(e) => s.push_str(&format!("{}; ", gen_expr(e))),
+                    Stmt::Expr(e) => s.push_str(&format!("{}; ", gen_expr(e))),
                 }
             }
             s.push_str(&gen_expr(tail));

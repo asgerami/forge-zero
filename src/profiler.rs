@@ -50,13 +50,7 @@ impl Profiler {
         let m = self.inner.lock().unwrap();
         let mut v: Vec<(String, FnStats)> = m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         // sorted by total time, hottest first
-        v.sort_by(|a, b| b.1.total_ns.cmp(&a.1.total_ns));
+        v.sort_by_key(|a| std::cmp::Reverse(a.1.total_ns));
         v
-    }
-    pub fn calls(&self, name: &str) -> u64 {
-        self.inner.lock().unwrap().get(name).map(|s| s.calls).unwrap_or(0)
-    }
-    pub fn clear(&self) {
-        self.inner.lock().unwrap().clear();
     }
 }

@@ -2,8 +2,9 @@
 //!
 //! Handles `initialize`, `tools/list`, `tools/call`.
 //! Tools: forge_run, forge_profile, forge_optimize, forge_bench,
-//! forge_list_functions. Every tool returns real data from the
-//! sandbox / profiler / optimizer, not canned strings.
+//! forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list.
+//! Every tool returns real data from the sandbox / profiler /
+//! optimizer / KV store, not canned strings.
 //!
 //! Wire format: one JSON object per line on stdin, one JSON object
 //! per line on stdout. Notifications (no `id`) get no response.
@@ -49,7 +50,7 @@ pub fn serve_stdio(app: &mut ForgeApp) {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "forge-zero", "version": "0.1.0"}
+                    "serverInfo": {"name": "forge-zero", "version": env!("CARGO_PKG_VERSION")}
                 }
             }),
             "tools/list" => json!({
@@ -60,11 +61,15 @@ pub fn serve_stdio(app: &mut ForgeApp) {
                 let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 match call_tool(app, name, &args) {
-                    Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":serde_json::to_string_pretty(&v).unwrap_or_default()}]}}),
+                    Ok(v) => {
+                        json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":serde_json::to_string_pretty(&v).unwrap_or_default()}]}})
+                    }
                     Err(e) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":e}}),
                 }
             }
-            _ => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("method not found: {method}")}}),
+            _ => {
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("method not found: {method}")}})
+            }
         };
         let _ = writeln!(stdout, "{}", resp);
         let _ = stdout.flush();
@@ -78,6 +83,9 @@ fn tools_list() -> Vec<Value> {
         json!({"name":"forge_optimize","description":"Prove then hot-swap a ForgeLang function to compiled Rust. Returns proof result, speedup and whether it swapped.","inputSchema":{"type":"object","properties":{"function":{"type":"string"}}}}),
         json!({"name":"forge_bench","description":"Benchmark interpreter vs optimized for fib/sum/is_prime and return times and speedup.","inputSchema":{"type":"object","properties":{}}}),
         json!({"name":"forge_list_functions","description":"List the ForgeLang functions available in the current program.","inputSchema":{"type":"object","properties":{}}}),
+        json!({"name":"forge_kv_get","description":"Get a value from the persistent string KV store (.forge/kv.json, or $FORGE_KV_PATH).","inputSchema":{"type":"object","properties":{"key":{"type":"string"}}}}),
+        json!({"name":"forge_kv_set","description":"Set a value in the persistent string KV store (.forge/kv.json, or $FORGE_KV_PATH).","inputSchema":{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string"}}}}),
+        json!({"name":"forge_kv_list","description":"List all pairs in the persistent string KV store.","inputSchema":{"type":"object","properties":{}}}),
     ]
 }
 
@@ -88,13 +96,16 @@ pub fn call_tool(app: &mut ForgeApp, name: &str, args: &Value) -> Result<Value, 
                 .get("file")
                 .and_then(|f| f.as_str())
                 .ok_or("forge_run requires 'file'")?;
-            let fuel = args.get("fuel").and_then(|f| f.as_u64()).unwrap_or(1_000_000);
+            let fuel = args
+                .get("fuel")
+                .and_then(|f| f.as_u64())
+                .unwrap_or(1_000_000);
             let mem = args.get("memory_mb").and_then(|f| f.as_u64()).unwrap_or(16) as usize;
             let out = sandbox::run_wasm_file(file, fuel, mem)?;
             Ok(json!({
-                "result": out.result, "export": out.export,
+                "result": out.result, "str_result": out.str_result, "export": out.export,
                 "boot_ms": out.boot_ms, "fuel_used": out.fuel_used, "fuel_limit": out.fuel_limit,
-                "logs": out.logs, "kv": out.kv,
+                "logs": out.logs, "logs_str": out.logs_str, "kv": out.kv, "str_kv": out.str_kv,
             }))
         }
         "forge_profile" => {
@@ -109,7 +120,10 @@ pub fn call_tool(app: &mut ForgeApp, name: &str, args: &Value) -> Result<Value, 
             Ok(json!({"profile": rows}))
         }
         "forge_optimize" => {
-            let f = args.get("function").and_then(|x| x.as_str()).ok_or("forge_optimize requires 'function'")?;
+            let f = args
+                .get("function")
+                .and_then(|x| x.as_str())
+                .ok_or("forge_optimize requires 'function'")?;
             let rep = app.optimize(f)?;
             Ok(json!({
                 "function": rep.function, "tested": rep.tested, "large_tested": rep.large_tested,
@@ -126,9 +140,45 @@ pub fn call_tool(app: &mut ForgeApp, name: &str, args: &Value) -> Result<Value, 
             let fns: Vec<Value> = app
                 .list_functions()
                 .iter()
-                .map(|(n, a)| json!({"name": n, "arity": a, "optimized": app.is_optimized(n)}))
+                .map(|(n, a)| {
+                    json!({"name": n, "arity": a, "optimized": app.is_optimized(n),
+                           "lib": app.registry.lib_path(n).map(|p| p.to_string_lossy().into_owned())})
+                })
                 .collect();
             Ok(json!({"functions": fns}))
+        }
+        "forge_kv_get" => {
+            let key = args
+                .get("key")
+                .and_then(|x| x.as_str())
+                .ok_or("forge_kv_get requires 'key'")?;
+            let store = crate::kv::KvStore::open()?;
+            match store.get(key) {
+                Some(v) => Ok(json!({"key": key, "value": v, "found": true})),
+                None => Ok(json!({"key": key, "value": null, "found": false})),
+            }
+        }
+        "forge_kv_set" => {
+            let key = args
+                .get("key")
+                .and_then(|x| x.as_str())
+                .ok_or("forge_kv_set requires 'key'")?;
+            let value = args
+                .get("value")
+                .and_then(|x| x.as_str())
+                .ok_or("forge_kv_set requires 'value'")?;
+            let mut store = crate::kv::KvStore::open()?;
+            store.set(key, value)?;
+            Ok(json!({"key": key, "value": value, "stored_in": store.path().to_string_lossy()}))
+        }
+        "forge_kv_list" => {
+            let store = crate::kv::KvStore::open()?;
+            let pairs: Vec<Value> = store
+                .list()
+                .iter()
+                .map(|(k, v)| json!({"key": k, "value": v}))
+                .collect();
+            Ok(json!({"pairs": pairs, "stored_in": store.path().to_string_lossy()}))
         }
         _ => Err(format!("unknown tool: {name}")),
     }

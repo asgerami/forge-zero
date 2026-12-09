@@ -5,24 +5,47 @@ make a hot function faster without changing what it computes.
 
 ## What it is
 
-Forge Zero is a single local binary (`forge`). It has two halves:
+Forge Zero is a single local binary (`forge`, v0.2.0). It has three
+halves:
 
 1. A WASM microkernel sandbox (wasmi, pure Rust). Guests run with
    fuel metering, a 16 MiB memory limit, and no filesystem, network,
-   or env access. Only `host.log`, `host.kv_get`, `host.kv_put`
-   (in-memory, numeric keys, per-guest) are allowed.
+   or env access. Host allow-list only: `host.log`, `host.kv_get`,
+   `host.kv_put` (numeric, in-memory, per-guest), plus string I/O
+   (`host.log_str`, `host.kv_put_str`, `host.kv_get_str`) and a
+   `main_str` string return (see below).
 2. A self-optimizer for ForgeLang, a tiny i64 expression language.
    It profiles functions, transpiles hot ones to Rust, compiles them
    with `rustc -O` to a cdylib, proves them by differential testing
    on 1000+ inputs, and only then hot-swaps them in live.
+3. Persistent string KV (`.forge/kv.json` in the CWD, or
+   `$FORGE_KV_PATH`) and `forge watch`, which polls a ForgeLang
+   file and auto-optimizes hot functions on change.
 
 ## When to use it
 
 - Run a `.wat` / `.wasm` guest you do not trust: `forge run examples/hello.wat`
+- Run a string guest: `forge run examples/hello_str.wat`
 - Find the hot function: `forge profile`
 - Make it fast, with proof: `forge optimize --fn fib`
 - See the whole story: `forge demo`
+- Compare against hand-written Rust: `forge bench`
+- Remember a string across runs: `forge kv set hello world`,
+  `forge kv get hello`, `forge kv list`
+- Let a guest use the persistent store: `forge run guest.wat --persistent-kv`
+- Auto-optimize on file change: `forge watch examples/fib.forge --once`
+  (or without `--once` to keep watching; poll 500 ms, Ctrl-C to stop)
 - Drive it from another agent over stdio MCP: `forge serve`
+
+## String I/O protocol
+
+Strings live in the guest's linear memory (exported as `"memory"`).
+Pass a string to a host function as `(ptr, len)`; max 1 MiB, UTF-8
+lossy, bounds-checked by the host. To return a string, export
+`main_str` as `() -> i64` packing `(len << 32) | ptr`; the host
+reads `memory[ptr..ptr+len]`. `host.kv_get_str` returns bytes
+written, `-1` if the key is missing, `-2` if the output buffer is
+too small. See `examples/hello_str.wat`.
 
 ## Safety rules (do not skip these)
 
@@ -37,6 +60,9 @@ Forge Zero is a single local binary (`forge`). It has two halves:
   change, not a quick edit.
 - Treat optimized code as untrusted until the proof passes, even
   though Forge generated it. The proof is the trust boundary.
+- Persistent KV is host-side only. A guest can only touch it through
+  `kv_put_str` / `kv_get_str`, and only when the host enabled
+  persistent mode. A guest never sees the file path.
 
 ## ForgeLang cheat sheet
 
@@ -55,13 +81,20 @@ transpilation and proof tractable.
 ## MCP tools
 
 `forge_run`, `forge_profile`, `forge_optimize`, `forge_bench`,
-`forge_list_functions`. All take JSON args and return real data
-from the sandbox / profiler / optimizer, not canned strings.
+`forge_list_functions`, `forge_kv_get`, `forge_kv_set`,
+`forge_kv_list`. All take JSON args and return real data
+from the sandbox / profiler / optimizer / KV store, not canned
+strings.
 
-## Limitations (v0.1)
+## Limitations (v0.2)
 
-- KV keys are numeric (i32), not strings.
+- Numeric KV keys are i32 and in-memory only; only string KV is persistent.
 - Optimizer supports functions of arity 1-2 only.
 - ForgeLang has no floats, strings, or arrays.
 - Proof inputs are mostly small (0..20 for fib) plus a few large
   spot checks; that is documented in the optimizer, not hidden.
+- `forge watch` polls mtime every 500 ms; changes faster than that
+  are coalesced into one cycle.
+- Bench opt/hand ratios for sub-10 us functions (sum, is_prime) are
+  noisy and dominated by call overhead; fib (~550 us) is the
+  reliable comparison, at ~1.1x.

@@ -3,11 +3,13 @@
 //! Single binary, local only, no cloud, no network.
 
 mod app;
+mod kv;
 mod lang;
 mod mcp;
 mod optimizer;
 mod profiler;
 mod sandbox;
+mod watch;
 
 use std::io::Write;
 use std::time::Instant;
@@ -19,7 +21,11 @@ use app::ForgeApp;
 use optimizer::fmt_ns;
 
 #[derive(Parser)]
-#[command(name = "forge", version = "0.1.0", about = "Forge Zero: self-optimizing WASM sandbox for agents")]
+#[command(
+    name = "forge",
+    version,
+    about = "Forge Zero: self-optimizing WASM sandbox for agents"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -34,6 +40,21 @@ enum Commands {
         fuel: u64,
         #[arg(long, default_value_t = 16)]
         memory: usize,
+        /// Use the persistent string KV store (.forge/kv.json) instead of in-memory KV
+        #[arg(long)]
+        persistent_kv: bool,
+    },
+    /// Persistent string KV store (.forge/kv.json, or $FORGE_KV_PATH)
+    Kv {
+        #[command(subcommand)]
+        command: KvCommands,
+    },
+    /// Watch a ForgeLang file, profile it, auto-optimize hot functions on change
+    Watch {
+        file: String,
+        /// Run one profile-optimize cycle and exit (for testing)
+        #[arg(long)]
+        once: bool,
     },
     /// Benchmark interpreter vs optimized for fib/sum/is_prime
     Bench,
@@ -55,15 +76,89 @@ enum Commands {
     Serve,
 }
 
+#[derive(Subcommand)]
+enum KvCommands {
+    /// Set a persistent string KV pair
+    Set { key: String, value: String },
+    /// Get a persistent string KV value (exit 1 if missing)
+    Get { key: String },
+    /// List all persistent string KV pairs
+    List,
+}
+
 #[derive(Debug, Clone)]
 pub struct BenchRow {
     pub function: String,
     pub bench_arg: Vec<i64>,
     pub before_ns: u128,
     pub after_ns: u128,
+    /// Hand-written Rust, same algorithm as the ForgeLang function.
+    pub hand_ns: u128,
     pub speedup: f64,
     pub swapped: bool,
     pub tested: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Hand-written Rust baselines (same algorithm as the ForgeLang versions).
+// These are what a human would write in Rust for the same job: recursive
+// fib, loop sum, trial-division prime test. Comparing Forge-optimized
+// against them shows whether the generated code is as good as
+// hand-written Rust for the same algorithm -- not whether Forge
+// invented a better algorithm (it does not; that would be a different
+// claim and an unfair one).
+
+fn hand_fib(n: i64) -> i64 {
+    if n < 2 {
+        n
+    } else {
+        hand_fib(n - 1) + hand_fib(n - 2)
+    }
+}
+
+fn hand_sum(n: i64) -> i64 {
+    let mut s = 0;
+    let mut i = 1;
+    while i <= n {
+        s += i;
+        i += 1;
+    }
+    s
+}
+
+fn hand_is_prime_from(n: i64, d: i64) -> i64 {
+    if d * d > n {
+        1
+    } else if n % d == 0 {
+        0
+    } else {
+        hand_is_prime_from(n, d + 1)
+    }
+}
+
+fn hand_is_prime(n: i64) -> i64 {
+    if n < 2 {
+        0
+    } else {
+        hand_is_prime_from(n, 2)
+    }
+}
+
+fn hand_call(name: &str, arg: &[i64]) -> i64 {
+    match (name, arg) {
+        ("fib", [a]) => hand_fib(*a),
+        ("sum", [a]) => hand_sum(*a),
+        ("is_prime", [a]) => hand_is_prime(*a),
+        _ => 0,
+    }
+}
+
+fn time_hand(name: &str, arg: &[i64], reps: usize) -> u128 {
+    let start = Instant::now();
+    for _ in 0..reps {
+        let _ = hand_call(name, arg);
+    }
+    start.elapsed().as_nanos() / reps as u128
 }
 
 fn time_interp(app: &ForgeApp, name: &str, arg: &[i64], reps: usize) -> u128 {
@@ -91,6 +186,7 @@ fn bench_one(app: &mut ForgeApp, name: &str) -> BenchRow {
         _ => vec![10],
     };
     let swapped = app.is_optimized(name);
+    let hand = time_hand(name, &bench_arg, 1000);
     if !swapped {
         match app.optimize(name) {
             Ok(rep) => {
@@ -99,6 +195,7 @@ fn bench_one(app: &mut ForgeApp, name: &str) -> BenchRow {
                     bench_arg,
                     before_ns: rep.before_ns_per_call,
                     after_ns: rep.after_ns_per_call,
+                    hand_ns: hand,
                     speedup: rep.speedup,
                     swapped: rep.swapped,
                     tested: rep.tested,
@@ -111,6 +208,7 @@ fn bench_one(app: &mut ForgeApp, name: &str) -> BenchRow {
                     bench_arg,
                     before_ns: 0,
                     after_ns: 0,
+                    hand_ns: hand,
                     speedup: 0.0,
                     swapped: false,
                     tested: 0,
@@ -121,12 +219,28 @@ fn bench_one(app: &mut ForgeApp, name: &str) -> BenchRow {
     let reps_interp = if name == "fib" { 3 } else { 20 };
     let before = time_interp(app, name, &bench_arg, reps_interp);
     let after = time_opt(app, name, &bench_arg, 1000);
-    let speedup = if after == 0 { f64::INFINITY } else { before as f64 / after as f64 };
-    BenchRow { function: name.to_string(), bench_arg, before_ns: before, after_ns: after, speedup, swapped, tested: 0 }
+    let speedup = if after == 0 {
+        f64::INFINITY
+    } else {
+        before as f64 / after as f64
+    };
+    BenchRow {
+        function: name.to_string(),
+        bench_arg,
+        before_ns: before,
+        after_ns: after,
+        hand_ns: hand,
+        speedup,
+        swapped,
+        tested: 0,
+    }
 }
 
 pub fn bench_all(app: &mut ForgeApp) -> Vec<BenchRow> {
-    ["fib", "sum", "is_prime"].iter().map(|n| bench_one(app, n)).collect()
+    ["fib", "sum", "is_prime"]
+        .iter()
+        .map(|n| bench_one(app, n))
+        .collect()
 }
 
 pub fn bench_json(app: &mut ForgeApp) -> serde_json::Value {
@@ -137,7 +251,10 @@ pub fn bench_json(app: &mut ForgeApp) -> serde_json::Value {
             json!({
                 "function": r.function, "bench_arg": r.bench_arg,
                 "before_ns_per_call": r.before_ns, "after_ns_per_call": r.after_ns,
+                "hand_ns_per_call": r.hand_ns,
                 "before": fmt_ns(r.before_ns), "after": fmt_ns(r.after_ns),
+                "hand_written": fmt_ns(r.hand_ns),
+                "opt_vs_hand": if r.hand_ns == 0 { 0.0 } else { r.after_ns as f64 / r.hand_ns as f64 },
                 "speedup": r.speedup, "swapped": r.swapped, "proof_tested": r.tested,
             })
         })
@@ -146,17 +263,28 @@ pub fn bench_json(app: &mut ForgeApp) -> serde_json::Value {
 }
 
 fn print_bench_table(rows: &[BenchRow]) {
-    println!("{:<10} {:<14} {:>14} {:>14} {:>10}", "function", "arg", "interpreted", "optimized", "speedup");
+    println!(
+        "{:<10} {:<10} {:>12} {:>12} {:>12} {:>9} {:>10}",
+        "function", "arg", "interpreted", "optimized", "hand-written", "speedup", "opt/hand"
+    );
     for r in rows {
+        let opt_vs_hand = if r.hand_ns == 0 {
+            f64::NAN
+        } else {
+            r.after_ns as f64 / r.hand_ns as f64
+        };
         println!(
-            "{:<10} {:<14} {:>14} {:>14} {:>9.1}x",
+            "{:<10} {:<10} {:>12} {:>12} {:>12} {:>8.1}x {:>9.2}x",
             r.function,
             format!("{:?}", r.bench_arg),
             fmt_ns(r.before_ns),
             fmt_ns(r.after_ns),
-            r.speedup
+            fmt_ns(r.hand_ns),
+            r.speedup,
+            opt_vs_hand
         );
     }
+    println!("hand-written = same algorithm, written by hand in Rust. opt/hand near 1.0 means the generated code is as fast as hand-written Rust.");
 }
 
 fn load_app(file: &Option<String>) -> ForgeApp {
@@ -183,25 +311,49 @@ const HELLO_WAT: &str = r#"
     (call $get (i32.const 3))))
 "#;
 
-const LOOP_BOMB_WAT: &str = r#"(module (func (export "main") (result i32) (loop $l (br $l)) (i32.const 0)))"#;
+const LOOP_BOMB_WAT: &str =
+    r#"(module (func (export "main") (result i32) (loop $l (br $l)) (i32.const 0)))"#;
 
 fn run_demo() {
-    println!("Forge Zero 0.1.0 -- self-optimizing WASM sandbox for agents");
+    println!(
+        "Forge Zero {} -- self-optimizing WASM sandbox for agents",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("Local only. Single binary. No cloud. No network.");
     println!();
     println!("== 1. WASM sandbox ==");
     let wasm = wat::parse_str(HELLO_WAT).expect("hello wat parses");
     match sandbox::run_wasm_bytes(&wasm, 1_000_000, 16) {
         Ok(out) => {
-            println!("guest hello: result={} export={} boot={:.2} ms fuel_used={}/{} logs={:?} kv={:?}",
-                out.result, out.export, out.boot_ms, out.fuel_used, out.fuel_limit, out.logs, out.kv);
+            println!(
+                "guest hello: result={} export={} boot={:.2} ms fuel_used={}/{} logs={:?} kv={:?}",
+                out.result,
+                out.export,
+                out.boot_ms,
+                out.fuel_used,
+                out.fuel_limit,
+                out.logs,
+                out.kv
+            );
         }
         Err(e) => println!("guest hello failed: {e}"),
     }
     if std::path::Path::new("examples/hello.wat").exists() {
         match sandbox::run_wasm_file("examples/hello.wat", 1_000_000, 16) {
-            Ok(out) => println!("examples/hello.wat: result={} boot={:.2} ms", out.result, out.boot_ms),
+            Ok(out) => println!(
+                "examples/hello.wat: result={} boot={:.2} ms",
+                out.result, out.boot_ms
+            ),
             Err(e) => println!("examples/hello.wat failed: {e}"),
+        }
+    }
+    if std::path::Path::new("examples/hello_str.wat").exists() {
+        match sandbox::run_wasm_file("examples/hello_str.wat", 1_000_000, 16) {
+            Ok(out) => println!(
+                "examples/hello_str.wat: str_result={:?} logs_str={:?} str_kv={:?} boot={:.2} ms",
+                out.str_result, out.logs_str, out.str_kv, out.boot_ms
+            ),
+            Err(e) => println!("examples/hello_str.wat failed: {e}"),
         }
     }
     println!("-- loop bomb (infinite loop guest, fuel=10_000) --");
@@ -215,18 +367,39 @@ fn run_demo() {
     let mut app = ForgeApp::new();
     let calls = ForgeApp::default_profile_calls();
     let stats = app.profile(&calls);
-    println!("{:<16} {:>8} {:>14} {:>12}", "function", "calls", "total", "avg/call");
+    println!(
+        "{:<16} {:>8} {:>14} {:>12}",
+        "function", "calls", "total", "avg/call"
+    );
     for (n, s) in &stats {
-        println!("{:<16} {:>8} {:>14} {:>12}", n, s.calls, fmt_ns(s.total_ns), fmt_ns(s.avg_ns()));
+        println!(
+            "{:<16} {:>8} {:>14} {:>12}",
+            n,
+            s.calls,
+            fmt_ns(s.total_ns),
+            fmt_ns(s.avg_ns())
+        );
     }
-    println!("Hottest function: {}", stats.first().map(|(n, _)| n.as_str()).unwrap_or("?"));
+    println!(
+        "Hottest function: {}",
+        stats.first().map(|(n, _)| n.as_str()).unwrap_or("?")
+    );
     println!();
     println!("== 3. Self-optimizer: proof before hot-swap (fib) ==");
     match app.optimize("fib") {
         Ok(rep) => {
-            println!("proof: tested={} inputs (1000+ deterministic + edge + large), mismatches={}", rep.tested, rep.mismatches);
-            println!("swapped: {}  before={}  after={}  speedup={:.1}x  bench_arg={:?}",
-                rep.swapped, fmt_ns(rep.before_ns_per_call), fmt_ns(rep.after_ns_per_call), rep.speedup, rep.bench_arg);
+            println!(
+                "proof: tested={} inputs (1000+ deterministic + edge + large), mismatches={}",
+                rep.tested, rep.mismatches
+            );
+            println!(
+                "swapped: {}  before={}  after={}  speedup={:.1}x  bench_arg={:?}",
+                rep.swapped,
+                fmt_ns(rep.before_ns_per_call),
+                fmt_ns(rep.after_ns_per_call),
+                rep.speedup,
+                rep.bench_arg
+            );
             println!("rust source: {}", rep.rust_source_path.display());
             println!("compiled lib: {}", rep.lib_path.display());
             let (v, used_opt) = app.call("fib", &[25]).unwrap();
@@ -239,11 +412,15 @@ fn run_demo() {
     let rows = bench_all(&mut app);
     print_bench_table(&rows);
     println!();
-    println!("== 5. MCP ==");
+    println!("== 5. MCP + KV + watch (v0.2) ==");
     println!("Run `forge serve` and send JSON-RPC over stdio.");
-    println!("Tools: forge_run, forge_profile, forge_optimize, forge_bench, forge_list_functions");
+    println!("Tools: forge_run, forge_profile, forge_optimize, forge_bench, forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list");
+    println!("Try: forge kv set hello world && forge kv get hello && forge kv list");
+    println!("Try: forge watch examples/fib.forge --once");
     println!();
-    println!("Demo done. Try: forge run examples/hello.wat | forge bench | forge optimize --fn sum");
+    println!(
+        "Demo done. Try: forge run examples/hello_str.wat | forge bench | forge optimize --fn sum"
+    );
     let _ = std::io::stdout().flush();
 }
 
@@ -252,22 +429,120 @@ fn main() {
     match cli.command {
         None => run_demo(),
         Some(Commands::Demo) => run_demo(),
-        Some(Commands::Run { file, fuel, memory }) => {
+        Some(Commands::Run {
+            file,
+            fuel,
+            memory,
+            persistent_kv,
+        }) => {
             let start = Instant::now();
-            match sandbox::run_wasm_file(&file, fuel, memory) {
+            let persistent = persistent_kv
+                || std::env::var("FORGE_PERSISTENT_KV")
+                    .map(|v| v == "1")
+                    .unwrap_or(false);
+            let opts = sandbox::SandboxOptions {
+                fuel,
+                memory_mb: memory,
+                persistent_kv: persistent,
+            };
+            match sandbox::run_wasm_file_with_options(&file, opts) {
                 Ok(out) => {
                     println!("result: {}", out.result);
+                    if let Some(s) = &out.str_result {
+                        println!("str_result: {s}");
+                    }
                     println!("export: {}", out.export);
                     println!("boot: {:.2} ms", out.boot_ms);
                     println!("fuel: {}/{}", out.fuel_used, out.fuel_limit);
                     println!("logs: {:?}", out.logs);
+                    if !out.logs_str.is_empty() {
+                        println!("logs_str: {:?}", out.logs_str);
+                    }
                     println!("kv: {:?}", out.kv);
+                    if !out.str_kv.is_empty() {
+                        println!("str_kv: {:?}", out.str_kv);
+                    }
                     println!("wall: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
                 }
                 Err(e) => {
                     eprintln!("error: {e}");
                     std::process::exit(1);
                 }
+            }
+        }
+        Some(Commands::Kv { command }) => match command {
+            KvCommands::Set { key, value } => match kv::KvStore::open() {
+                Ok(mut store) => match store.set(&key, &value) {
+                    Ok(()) => println!(
+                        "set {} = {} (stored in {})",
+                        key,
+                        value,
+                        store.path().display()
+                    ),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            },
+            KvCommands::Get { key } => match kv::KvStore::open() {
+                Ok(store) => match store.get(&key) {
+                    Some(v) => println!("{v}"),
+                    None => {
+                        eprintln!("key not found: {key}");
+                        std::process::exit(1);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            },
+            KvCommands::List => match kv::KvStore::open() {
+                Ok(store) => {
+                    for (k, v) in store.list() {
+                        println!("{k} = {v}");
+                    }
+                    if store.is_empty() {
+                        println!("(empty, stored in {})", store.path().display());
+                    } else {
+                        println!(
+                            "({} pairs, stored in {})",
+                            store.len(),
+                            store.path().display()
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            },
+        },
+        Some(Commands::Watch { file, once }) => {
+            if once {
+                match watch::watch_once(&file, watch::DEFAULT_THRESHOLD_NS) {
+                    Ok(rep) => println!(
+                        "watch --once done: function={:?} hottest_total={} swapped={} speedup={:.1}x result={:?} optimized={}",
+                        rep.function,
+                        fmt_ns(rep.hottest_total_ns),
+                        rep.swapped,
+                        rep.speedup,
+                        rep.result,
+                        rep.optimized
+                    ),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else if let Err(e) = watch::watch_loop(&file, watch::DEFAULT_THRESHOLD_NS) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
             }
         }
         Some(Commands::Bench) => {
@@ -279,9 +554,18 @@ fn main() {
             let app = load_app(&file);
             let calls = ForgeApp::default_profile_calls();
             let stats = app.profile(&calls);
-            println!("{:<16} {:>8} {:>14} {:>12}", "function", "calls", "total", "avg/call");
+            println!(
+                "{:<16} {:>8} {:>14} {:>12}",
+                "function", "calls", "total", "avg/call"
+            );
             for (n, s) in &stats {
-                println!("{:<16} {:>8} {:>14} {:>12}", n, s.calls, fmt_ns(s.total_ns), fmt_ns(s.avg_ns()));
+                println!(
+                    "{:<16} {:>8} {:>14} {:>12}",
+                    n,
+                    s.calls,
+                    fmt_ns(s.total_ns),
+                    fmt_ns(s.avg_ns())
+                );
             }
         }
         Some(Commands::Optimize { function, file }) => {
@@ -289,7 +573,10 @@ fn main() {
             match app.optimize(&function) {
                 Ok(rep) => {
                     println!("function: {}", rep.function);
-                    println!("proof: tested={} (incl. {} large), mismatches={}", rep.tested, rep.large_tested, rep.mismatches);
+                    println!(
+                        "proof: tested={} (incl. {} large), mismatches={}",
+                        rep.tested, rep.large_tested, rep.mismatches
+                    );
                     if !rep.mismatch_examples.is_empty() {
                         println!("mismatch examples: {:?}", rep.mismatch_examples);
                     }
@@ -301,7 +588,10 @@ fn main() {
                     println!("lib: {}", rep.lib_path.display());
                     let bench_arg = rep.bench_arg.clone();
                     let (v, used_opt) = app.call(&function, &bench_arg).unwrap_or((0, false));
-                    println!("after hot-swap, {}({:?}) = {} (optimized={})", function, bench_arg, v, used_opt);
+                    println!(
+                        "after hot-swap, {}({:?}) = {} (optimized={})",
+                        function, bench_arg, v, used_opt
+                    );
                     if !rep.swapped {
                         std::process::exit(2);
                     }
