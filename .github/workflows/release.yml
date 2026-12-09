@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and release (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: forge-linux-x86_64.tar.gz
+            ext: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: forge-macos-arm64.tar.gz
+            ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: forge-windows-x86_64.zip
+            ext: zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package (Linux / macOS)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar czf "dist/${{ matrix.asset }}" -C "target/${{ matrix.target }}/release" forge
+          tar tzf "dist/${{ matrix.asset }}"
+      - name: Package (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "target/${{ matrix.target }}/release/forge.exe" -DestinationPath "dist/${{ matrix.asset }}"
+          Get-ChildItem dist
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            Forge Zero ${{ github.ref_name }} — self-optimizing WASM sandbox for agents.
+
+            Install (no Rust needed):
+            ```sh
+            curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh | sh
+            ```
+
+            Or download the asset for your platform below and put `forge` (or `forge.exe` on Windows) on your PATH, then run `forge demo`.
+
+            Assets:
+            - `forge-linux-x86_64.tar.gz` — Linux x86_64
+            - `forge-macos-arm64.tar.gz` — macOS Apple Silicon
+            - `forge-windows-x86_64.zip` — Windows x86_64 (`forge.exe` inside)
+
+            Optimizing still shells out to `rustc` at optimize time; see README.
