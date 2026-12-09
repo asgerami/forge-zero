@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh
 ```
 
 That detects Linux/macOS + x86_64/arm64, downloads the matching asset
-for the latest release (falling back to v0.4.0 if the Releases API is
+for the latest release (falling back to v0.5.0 if the Releases API is
 unreachable), and installs to `$HOME/.local/bin` (no sudo). Windows:
 download `forge-windows-x86_64.zip` from the Releases page and put
 `forge.exe` on your PATH.
@@ -30,7 +30,50 @@ sh install.sh --from-file ./forge-linux-x86_64.tar.gz
 # or: FORGE_INSTALL_FROM_FILE=./forge-linux-x86_64.tar.gz sh install.sh
 ```
 
-## v0.5.0 (2026-12-09, tag `v0.5.0` — pending)
+## v0.6.0 (2026-12-09, tag `v0.6.0` — pending)
+
+The agent loop: an agent with only `forge serve` can write a function,
+test it, fix it from the errors, and get it compiled, in one tool.
+
+- `forge_eval` MCP tool and `forge eval` CLI: define ForgeLang
+  functions (they persist for the session), run them on `args` or
+  `cases` (`expect` / `expect_error`), get per-case results, and have
+  hot functions (20 ms interpreted, cases passing) proven and
+  compiled automatically (`optimize: auto | always | never`).
+- Interpreter budget: step limit, recursion depth limit, wall-clock
+  timeout, string and array size limits. Runaway agent code returns
+  `step_limit` / `depth_limit` / `timeout` / `size_limit` errors
+  instead of hanging or overflowing the stack.
+- Errors an agent can act on: compile errors with line, column, the
+  source line, a caret and a hint (`+=`, `return`, `for`, `'x'`,
+  unknown names with "did you mean", arity); runtime errors with kind,
+  a call trace and a hint. The parser no longer turns bad syntax
+  into `0`.
+- Language: `xs[i] = v`, string builtins `code`, `chr`, `substr`,
+  `find`, `true`/`false`, `//` comments, `let x: T`, any number of
+  parameters. `s = s + t` and `xs = push(xs, x)` append in place, and
+  variables are no longer copied when indexed or passed to builtins
+  (linear instead of quadratic loops).
+- Compiled code: any signature, including str and array parameters
+  and returns, through a generic C ABI; errors (division by zero,
+  out of bounds, budget) unwind inside the library and come back as
+  errors instead of aborting the host; step counts match the
+  interpreter exactly. Nested calls from interpreted code use
+  compiled callees.
+- Proof: the caller's cases plus 1000 seeded, type-driven inputs
+  (edge values, random values, mutations of the caller's inputs);
+  values and step counts must match, and errors in both engines
+  count as agreement. Reproducible with `seed`. A failed attempt is
+  not retried until the code changes. Compiled functions are dropped
+  when they or a callee are redefined.
+- MCP: tool failures are results with `isError: true`; `forge_run`,
+  `forge_run_multi`, `forge_run_cases` take inline WAT (`source`) and
+  call the session's functions through the bridge; `forge_profile`
+  reports session usage; `forge_list_functions` gives signatures;
+  `initialize` returns usage instructions.
+- Generated Rust is compiled as edition 2021.
+
+## v0.5.0 (2026-12-09, tag `v0.5.0`, released)
 
 - Capability manifest: `forge run guest.wat --caps caps.json` — scoped fs (`host.fs_read` / `host.fs_write`, one allowed dir), env allow-list (`host.env_get`), plain-HTTP fetch for listed hostnames only (`host.http_fetch`, no TLS yet).
 - Compiled WASM from Rust: `examples/rust-guest` builds to `wasm32-unknown-unknown` and runs (result 99, logs [42]).

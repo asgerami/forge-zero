@@ -486,3 +486,45 @@ fn optimize_str_len_and_arr_total_via_cli() {
         );
     }
 }
+
+#[test]
+fn eval_defines_tests_and_reports_errors_via_cli() {
+    let bin = forge_bin();
+    let out = Command::new(&bin)
+        .args([
+            "eval",
+            "examples/words.forge",
+            "--cases",
+            "examples/words_cases.json",
+            "--optimize",
+            "always",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], serde_json::json!(true), "{j:#}");
+    assert_eq!(j["summary"]["passed"], serde_json::json!(4));
+    assert_eq!(
+        j["optimization"]["status"],
+        serde_json::json!("swapped"),
+        "{j:#}"
+    );
+
+    // A compile error: exit 2, position and hint on stdout.
+    let out = Command::new(&bin)
+        .args(["eval", "-e", "fn f(n: int) -> int = n * m", "--args", "[1]"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("line 1, column 27") && s.contains("did you mean `n`?"),
+        "{s}"
+    );
+}

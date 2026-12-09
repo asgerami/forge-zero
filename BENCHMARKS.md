@@ -4,7 +4,70 @@ Measured on this VM (4 CPUs, ~7.8 GB RAM, Rust 1.100.1,
 `cargo build --release -j1`, binary `target/release/forge`).
 Numbers vary a few percent run to run; the tables below are one full
 `forge demo` run and one separate `forge bench` run the same day.
-Latest version first (v0.5.0); older versions below for comparison.
+Latest version first (v0.6.0); older versions below for comparison.
+
+## v0.6.0 (agent loop) — `forge bench` and `forge demo` section 8
+
+Same VM (4 CPUs), Rust 1.97, binary 3,982,600 bytes (4.0 MB).
+
+Compiled code now carries a step budget, a recursion-depth limit and
+a wall-clock check, and reports errors instead of aborting, so it is
+slower relative to hand-written Rust than in v0.5.0 (fib: about 2.9x
+here, was ~1.0x). That is deliberate: compiled agent code cannot run
+forever or take the process down, and the proof compares step counts
+between the interpreter and the compiled code. Tiny calls
+(`float_mean`, `str_len`) are dominated by the per-call ABI cost
+(argument marshalling, the budget struct, `catch_unwind`), ~100 ns.
+
+```
+function   arg                     interpreted    optimized hand-written   speedup   opt/hand
+fib        25                        106.43 ms     609.0 us     208.8 us    174.7x      2.92x
+sum        10000                       2.14 ms       7.0 us       1.4 us    307.2x      5.15x
+is_prime   7919                        33.9 us       325 ns       136 ns    104.2x      2.39x
+float_sum  1000                       221.8 us       2.2 us       519 ns     99.9x      4.28x
+float_mean 10, 20, 30, 40               476 ns       116 ns         6 ns      4.1x     19.33x
+str_len    hello forge zero             296 ns       103 ns         2 ns      2.9x     51.50x
+concat_len hello , forge                524 ns       139 ns        34 ns      3.8x      4.09x
+arr_total  [1, 2, 3, 4, 5, 6, …         435 ns       261 ns        25 ns      1.7x     10.44x
+arr_mean   [1.5, 2.5, 3.5, 4.5]         363 ns       184 ns        23 ns      2.0x      8.00x
+arr_sum_n  10                           4.8 us       135 ns         5 ns     35.5x     27.00x
+hand-written = same algorithm, written by hand in Rust, with no limits. Compiled ForgeLang counts every call and loop
+iteration against its step budget (so it cannot hang, and so the proof can compare step counts), which costs
+a few ns per step and blocks some loop optimizations: opt/hand is the price of that guarantee.
+```
+
+The agent loop from `forge demo` (an agent's function, a 72 KB string,
+auto-optimized once it got hot):
+
+```
+== 8. The agent loop (forge_eval): write, test, fix, get it compiled ==
+-- attempt 1: ok=false
+   compile error: 1 error in the source; nothing was defined
+   error: compound assignment `+=` is not supported
+    --> line 5, column 34
+     |
+   5 |     if c != 32 && prev == 32 { n += 1; }
+     |                                  ^^
+   hint: write it out: x = x + 1;
+-- attempt 2: ok=false
+   fn words(s: str) -> int
+   PASS ("hello world") = 2 (expected 2)  [12 steps, 13.7 us, interpreter]
+   FAIL ("  spaced   out  ") = 8 (expected 2)  [17 steps, 5.9 us, interpreter]
+   FAIL ("") = 1 (expected 0)  [1 steps, 791 ns, interpreter]
+   3 cases: 1 passed, 2 failed, 0 errors
+   optimization: skipped (cases are failing; optimizing waits until they pass)
+-- attempt 3: ok=true
+   fn words(s: str) -> int
+   PASS ("hello world") = 2 (expected 2)  [12 steps, 13.1 us, interpreter]
+   PASS ("  spaced   out  ") = 2 (expected 2)  [17 steps, 8.2 us, interpreter]
+   PASS ("") = 0 (expected 0)  [1 steps, 850 ns, interpreter]
+   3 cases: 3 passed, 0 failed, 0 errors
+   optimization: skipped (not hot yet: 22.1 us interpreted in this session, threshold 20.00 ms (use optimize: "always" to compile now))
+-- big input, call 1: words(<71999 bytes>) = 12000 in 32.39 ms (interpreter); optimization: swapped
+   proof: 838 inputs agreed (plus 171 where both engines failed the same way), 0 mismatches
+   benchmark: interpreted 32.07 ms -> compiled 63.9 us (501.9x)
+-- big input, call 2: words(<71999 bytes>) = 12000 in 168.5 us (compiled); optimization: already_optimized
+```
 
 ## v0.5.0 — `forge demo` (final run, 2026-12-09)
 
