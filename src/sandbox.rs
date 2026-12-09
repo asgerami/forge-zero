@@ -61,7 +61,7 @@ use std::time::Instant;
 
 use wasmi::{Caller, Config, Engine, Extern, Linker, Module, Store, StoreLimitsBuilder};
 
-use crate::caps::{resolve_fs_path, Caps};
+use crate::caps::{is_inside, resolve_fs_path, Caps};
 use crate::kv::KvStore;
 use crate::lang::Value;
 
@@ -420,7 +420,7 @@ fn link_host_funcs(linker: &mut Linker<HostState>) -> Result<(), String> {
                     Err(_) => return -1,
                 };
                 if let Some(parent) = full.parent() {
-                    if std::fs::create_dir_all(parent).is_err() {
+                    if std::fs::create_dir_all(parent).is_err() || !is_inside(&base, parent) {
                         return -1;
                     }
                 }
@@ -1079,6 +1079,50 @@ mod tests {
         assert_eq!(out.result, -1);
         assert!(!std::env::temp_dir().join("escape.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: a guest must not write outside the allowed dir
+    /// through a symlink placed in it, whether the link points at
+    /// a directory (with new subdirectories under it) or at a
+    /// file that does not exist yet.
+    #[cfg(unix)]
+    #[test]
+    fn fs_write_through_symlink_cannot_escape() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join("forge-zero-fs-symlink-escape");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("allowed");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, dir.join("link")).unwrap();
+        symlink(outside.join("target.txt"), dir.join("dangling")).unwrap();
+        let wat = r#"
+        (module
+          (import "host" "fs_write" (func $w (param i32 i32 i32 i32) (result i32)))
+          (import "host" "log" (func $log (param i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "link/x.txt")
+          (data (i32.const 32) "link/new/x.txt")
+          (data (i32.const 64) "dangling")
+          (data (i32.const 96) "ok/x.txt")
+          (data (i32.const 128) "escaped")
+          (func (export "main") (result i32)
+            (call $log (call $w (i32.const 0) (i32.const 10) (i32.const 128) (i32.const 7)))
+            (call $log (call $w (i32.const 32) (i32.const 14) (i32.const 128) (i32.const 7)))
+            (call $log (call $w (i32.const 64) (i32.const 8) (i32.const 128) (i32.const 7)))
+            (call $w (i32.const 96) (i32.const 8) (i32.const 128) (i32.const 7))))
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let out =
+            run_wasm_bytes_with_bridge(&wasm, opts_with_caps(caps_with_dir(&dir)), None).unwrap();
+        assert_eq!(out.logs, vec![-1, -1, -1]);
+        // A plain new subdirectory inside the allowed dir still works.
+        assert_eq!(out.result, 7);
+        assert!(dir.join("ok/x.txt").exists());
+        // Nothing at all was created outside.
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

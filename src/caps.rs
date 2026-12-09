@@ -107,9 +107,10 @@ impl Caps {
 
 /// Resolve a guest-supplied relative path against the canonical
 /// allowed directory. Rejects absolute paths and any `..` that
-/// would escape the directory, lexically and (when the target
-/// exists) by canonicalization, so a symlink inside the dir
-/// cannot smuggle a read outside it either.
+/// would escape the directory, lexically and by canonicalizing
+/// the deepest part of the path that exists, so a symlink inside
+/// the dir (to a directory or a missing file outside it) cannot
+/// smuggle a read or a write outside it either.
 pub fn resolve_fs_path(base: &Path, guest_path: &str) -> Result<PathBuf, String> {
     if guest_path.is_empty() || guest_path.contains('\0') {
         return Err("empty fs path".to_string());
@@ -134,31 +135,45 @@ pub fn resolve_fs_path(base: &Path, guest_path: &str) -> Result<PathBuf, String>
         return Err("fs path is the allowed dir itself".to_string());
     }
     let joined = base.join(&rel);
-    // If the target (or its parent) exists, canonicalize and
-    // check the prefix — this catches symlink escapes.
-    let probe = if joined.exists() {
-        joined.clone()
-    } else {
-        joined
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or(joined.clone())
-    };
-    if let Ok(canon) = std::fs::canonicalize(&probe) {
-        let expected = if joined.exists() {
-            canon
-        } else {
-            // Parent canonicalized; re-append the final component.
-            match joined.file_name() {
-                Some(name) => canon.join(name),
-                None => canon,
+    let escapes = || format!("fs path escapes allowed dir: {guest_path}");
+    // Walk up to the deepest entry that is really on disk.
+    // `symlink_metadata` does not follow a final symlink, so a
+    // dangling link counts as present here (and then fails to
+    // canonicalize below) rather than being mistaken for a
+    // free name. `base` exists, so the walk always stops.
+    let mut existing = joined.as_path();
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                existing = existing.parent().ok_or_else(escapes)?;
             }
-        };
-        if !expected.starts_with(base) {
-            return Err(format!("fs path escapes allowed dir: {guest_path}"));
+            Err(_) => return Err(escapes()),
         }
     }
-    Ok(joined)
+    // Resolve every symlink in the part that exists and check it
+    // is still inside the allowed dir. The rest of the path does
+    // not exist yet, so a caller creating it creates plain
+    // directories under a checked parent.
+    let canon = std::fs::canonicalize(existing).map_err(|_| escapes())?;
+    if !canon.starts_with(base) {
+        return Err(escapes());
+    }
+    let rest = joined.strip_prefix(existing).map_err(|_| escapes())?;
+    Ok(if rest.as_os_str().is_empty() {
+        canon
+    } else {
+        canon.join(rest)
+    })
+}
+
+/// True when `path` resolves to a location inside `base`.
+/// `fs_write` uses it after creating parent directories, so a
+/// symlink swapped in between the check and the write is caught.
+pub fn is_inside(base: &Path, path: &Path) -> bool {
+    std::fs::canonicalize(path)
+        .map(|p| p.starts_with(base))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -204,5 +219,42 @@ mod tests {
         assert!(resolve_fs_path(&base, "/etc/passwd").is_err());
         assert!(resolve_fs_path(&base, "a/../../escape.txt").is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Regression: a symlink in the allowed dir must not let a
+    /// path escape when the rest of the path does not exist yet,
+    /// nor when the link itself points at a missing file.
+    #[cfg(unix)]
+    #[test]
+    fn fs_path_symlink_escapes_denied() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join("forge-zero-caps-symlink");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("allowed/sub")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let base = root.join("allowed");
+        symlink(root.join("outside"), base.join("link")).unwrap();
+        symlink(root.join("outside/missing.txt"), base.join("dangling")).unwrap();
+        symlink(base.join("sub"), base.join("inner")).unwrap();
+
+        // Through a link to a directory outside, existing or not.
+        assert!(resolve_fs_path(&base, "link").is_err());
+        assert!(resolve_fs_path(&base, "link/x.txt").is_err());
+        assert!(resolve_fs_path(&base, "link/new/x.txt").is_err());
+        assert!(resolve_fs_path(&base, "link/a/b/c/x.txt").is_err());
+        // A dangling link to a file outside.
+        assert!(resolve_fs_path(&base, "dangling").is_err());
+        // A link that stays inside is still fine, and resolves to
+        // the real location.
+        assert_eq!(
+            resolve_fs_path(&base, "inner/new/x.txt").unwrap(),
+            base.join("sub/new/x.txt")
+        );
+        assert_eq!(
+            resolve_fs_path(&base, "fresh/dir/x.txt").unwrap(),
+            base.join("fresh/dir/x.txt")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
