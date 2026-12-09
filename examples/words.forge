@@ -1,0 +1,14 @@
+// Count the words in a string (runs of non-space characters).
+// forge eval examples/words.forge --cases examples/words_cases.json
+fn words(s: str) -> int = {
+  let n = 0;
+  let i = 0;
+  let prev = 32; // byte value of ' '
+  while i < len(s) {
+    let c = code(s, i);
+    if c != 32 && prev == 32 { n = n + 1; }
+    prev = c;
+    i = i + 1;
+  }
+  n
+}

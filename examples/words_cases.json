@@ -1,0 +1,8 @@
+{
+  "cases": [
+    {"args": ["hello world"], "expect": 2},
+    {"args": ["  spaced   out  "], "expect": 2},
+    {"args": [""], "expect": 0},
+    {"args": ["one"], "expect": 1}
+  ]
+}

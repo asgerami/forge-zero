@@ -65,10 +65,48 @@ pub fn load_cases(path: &str) -> Result<CasesFile, String> {
     serde_json::from_str(&text).map_err(|e| format!("cannot parse cases file {path}: {e}"))
 }
 
-/// Run `guest_path` once per case. Each run is a fresh sandbox
-/// (own KV, fuel, bridge app), so cases cannot leak state into
-/// each other.
+/// Run `guest_path` once per case, with a fresh default app behind
+/// the ForgeLang bridge.
 pub fn run_cases(guest_path: &str, cases: &CasesFile, opts: &SandboxOptions) -> CasesReport {
+    let app = ForgeApp::new();
+    match sandbox::load_wasm_bytes(guest_path) {
+        Ok(wasm) => run_cases_bytes(&wasm, cases, opts, app.bridge_fn()),
+        Err(e) => all_failed(cases, e),
+    }
+}
+
+fn all_failed(cases: &CasesFile, e: String) -> CasesReport {
+    let results: Vec<CaseResult> = cases
+        .cases
+        .iter()
+        .map(|c| CaseResult {
+            args: c.args.clone(),
+            expect: c.expect,
+            actual: None,
+            passed: false,
+            fuel_used: 0,
+            logs: Vec::new(),
+            error: Some(e.clone()),
+        })
+        .collect();
+    let failed = results.len();
+    CasesReport {
+        function: cases.function.clone(),
+        results,
+        passed: 0,
+        failed,
+    }
+}
+
+/// Run a compiled guest once per case. Each run is a fresh sandbox
+/// (own KV, fuel), so cases cannot leak state into each other; the
+/// bridge is shared, so they all see the same ForgeLang program.
+pub fn run_cases_bytes(
+    wasm: &[u8],
+    cases: &CasesFile,
+    opts: &SandboxOptions,
+    bridge: sandbox::BridgeFn,
+) -> CasesReport {
     let mut results = Vec::new();
     for case in &cases.cases {
         let mut seed_kv: HashMap<i32, i32> = HashMap::new();
@@ -83,9 +121,7 @@ pub fn run_cases(guest_path: &str, cases: &CasesFile, opts: &SandboxOptions) -> 
         let mut run_opts = opts.clone();
         run_opts.seed_kv = seed_kv;
         run_opts.seed_str_kv = seed_str_kv;
-        let app = ForgeApp::new();
-        let bridge = app.bridge_fn();
-        let outcome = sandbox::run_wasm_file_with_bridge(guest_path, run_opts, Some(bridge));
+        let outcome = sandbox::run_wasm_bytes_with_bridge(wasm, run_opts, Some(bridge.clone()));
         match outcome {
             Ok(out) => {
                 let actual = out.result as i64;

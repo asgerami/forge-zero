@@ -19,12 +19,16 @@ halves:
    env (`host.env_get`, listed names only), and plain-HTTP fetch
    (`host.http_fetch`, listed hostnames only, no TLS yet). Without
    a manifest, no fs, no network, no env.
-2. A self-optimizer for ForgeLang, a tiny typed expression language
-   (Int/Float/Str/Arr, up to 4 args, typed annotations).
-   It profiles functions, transpiles hot ones to Rust, compiles them
-   with `rustc -O` to a cdylib, proves them by differential testing
-   on 1000+ inputs (interpreter plus a second oracle for
-   fib/sum/is_prime), and only then hot-swaps them in live.
+2. ForgeLang, a small strict language an agent can write functions
+   in (int/float/str/arrays, any arity, any return type), with a
+   self-optimizer. Every call is budgeted (steps, recursion depth,
+   wall clock, string/array size), so agent code cannot hang or
+   crash the host. Hot functions are transpiled to Rust, compiled
+   with `rustc -O` to a cdylib, proven by differential testing
+   (the caller's cases plus 1000 seeded, type-driven inputs; results
+   and step counts must match the interpreter), and only then
+   hot-swapped in live. `forge_eval` / `forge eval` is the one-call
+   loop: define, test, read errors, fix, get compiled.
 3. Persistent KV (`.forge/kv.json` in the CWD, or
    `$FORGE_KV_PATH`) — strings and numbers — and `forge watch`,
    which polls a ForgeLang file and auto-optimizes hot functions
@@ -47,6 +51,42 @@ and `forge serve` do not. To test the installer without a real
 release: `sh install.sh --from-file ./forge-linux-x86_64.tar.gz`.
 Build from source instead: `cargo build --release -j1`, then
 `./target/release/forge demo`. Release notes: `RELEASES.md`.
+
+## The forge_eval loop (start here)
+
+To write a function and know it works, call the `forge_eval` MCP tool
+(or `forge eval` on the CLI) with `source` and `cases`:
+
+```json
+{"source": "fn words(s: str) -> int = { ... }",
+ "cases": [{"args": ["hello world"], "expect": 2},
+           {"args": [""], "expect": 0},
+           {"args": ["x"], "expect_error": "out of bounds"}]}
+```
+
+Read the answer by `ok` and `stage`:
+
+- `"stage": "compile"`: `errors[]` has `line`, `column`, `message`,
+  `hint`; nothing was defined. Fix and resend.
+- `"stage": "request"` / `"input"`: the call itself was malformed
+  (unknown function, wrong arg count, an arg JSON cannot be a value).
+- otherwise `results[]` has, per case, `result` vs `expect` and
+  `passed`, or `error` with `kind` (`runtime`, `type`, `step_limit`,
+  `depth_limit`, `timeout`, `size_limit`), `message`, `trace` (the
+  innermost calls) and `hint`. `next` says what to do.
+- `optimization.status`: `skipped` (not hot yet, or cases failing),
+  `swapped` (proven and compiled; `proof` and `benchmark` say how),
+  `rejected` (the compiled version disagreed on some input; the
+  interpreter keeps running it, `proof.examples` shows the input),
+  `unsupported` (a construct the code generator does not compile;
+  `reason` says which), `compile_failed` (a Forge bug; the
+  interpreter keeps running), `unavailable` (no rustc), `not_retried`.
+  `optimize: "always"` compiles now; `"never"` turns it off.
+
+Functions persist for the server's lifetime: later calls can pass
+just `function` + `args`, and later sources can call earlier
+functions. Redefining a function drops its compiled version and those
+of its callers. Big arguments and results are previewed, not echoed.
 
 ## When to use it
 
@@ -75,6 +115,7 @@ Build from source instead: `cargo build --release -j1`, then
 - Auto-optimize on file change: `forge watch examples/fib.forge --once`
   (or without `--once` to keep watching; poll 500 ms, Ctrl-C to stop)
 - Drive it from another agent over stdio MCP: `forge serve`
+- Write and test a function in one step: `forge eval examples/words.forge --cases examples/words_cases.json`
 
 ## String I/O protocol
 
@@ -150,35 +191,55 @@ own KV namespace, fuel, and memory.
 ## ForgeLang cheat sheet
 
 ```
-fn fib(n) = if n < 2 { n } else { fib(n-1) + fib(n-2) }
-fn sum(n) = { let s = 0; let i = 1; while i <= n { s = s + i; i = i + 1; } s }
-fn is_prime(n) = if n < 2 { 0 } else { is_prime_from(n, 2) }
-fn gcd(a, b) = if b == 0 { a } else { gcd(b, a % b) }
-fn float_sum(n: int) -> float = { let s = 0.0; let i = 1; while i <= n { s = s + i; i = i + 1; } s }
-fn str_len(s: str) -> int = len(s)
-fn arr_total(a: [int]) -> int = sum_arr(a)
+fn fib(n: int) -> int = if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+fn mean(xs: [int]) -> float = if len(xs) == 0 { 0.0 } else { float(sum_arr(xs)) / len(xs) }
+fn isort(xs: [int]) -> [int] = {
+  let i = 1;
+  while i < len(xs) {
+    let x = xs[i]; let j = i - 1;
+    while j >= 0 && xs[j] > x { xs[j + 1] = xs[j]; j = j - 1; }
+    xs[j + 1] = x;
+    i = i + 1;
+  }
+  xs
+}
+fn after(s: str, sep: str) -> str = { let i = find(s, sep); if i < 0 { "" } else { substr(s, i + len(sep), len(s)) } }
 ```
 
-Values are `Int(i64) | Float(f64) | Str(String) | Arr(Vec<Value>)`.
-Operators: `+ - * / % < <= > >= == != && || !`, with Int-to-Float
-promotion when either side is Float. Strings support `+` (concat)
-and `len`; arrays support literals, indexing, `len`, `sum_arr` /
-`mean_arr`. Types can be annotated (`fn f(n: int) -> float = ...`);
-unannotated params/returns default to `int`. Up to 4 args.
-Optimized entry points return Int or Float only — a function
-returning a String or an array has no C-ABI entry point and the
-optimizer reports that instead of swapping it. No I/O or heap by
-the language itself. That is intentional: it is what makes
-transpilation and proof tractable.
+- Types: `int` (i64, wrapping arithmetic), `float`, `str`, `[T]`.
+  Annotate parameters and returns; an unannotated one is dynamic in
+  the interpreter and compiles as `int` (write `-> float` etc. to
+  get a compiled float/str/array return). `true`/`false` are 1/0.
+- A block `{ stmt; stmt; expr }` evaluates to its last expression.
+  Statements: `let x = e;`, `x = e;`, `xs[i] = e;`, `while c { ... }`.
+  `if c { a } else { b }` is an expression. No `return`, `for`,
+  `+=`, closures or maps (the compiler says so, with a hint).
+- Operators: `+ - * / % == != < <= > >= && || !`; int/float mix
+  promotes to float; `str + str` concatenates; `/` and `%` by zero
+  are runtime errors.
+- Builtins: `len`, `push(xs, x)` (`xs = push(xs, x)` appends in
+  place), `sum_arr`, `mean_arr`, `abs`, `min`, `max`, `int`, `float`,
+  `str`; strings are byte-indexed: `code(s, i)`, `chr(n)`,
+  `substr(s, start, count)` (clamped), `find(s, sub)` (-1 if absent).
+- Limits per top-level call (defaults): 100M steps (a step is a call
+  or a loop iteration), depth 2000, 10 s, 16 MiB strings, 4M-element
+  arrays. `forge_eval` takes `max_steps` and `timeout_ms`.
 
 ## MCP tools
 
-`forge_run`, `forge_run_multi`, `forge_run_cases`, `forge_profile`,
-`forge_optimize`, `forge_bench`, `forge_list_functions`,
-`forge_kv_get`, `forge_kv_set`, `forge_kv_list`,
-`forge_kv_get_num`, `forge_kv_set_num` (12 tools).
+`forge_eval`, `forge_run`, `forge_run_multi`, `forge_run_cases`,
+`forge_profile`, `forge_optimize`, `forge_bench`,
+`forge_list_functions`, `forge_kv_get`, `forge_kv_set`,
+`forge_kv_list`, `forge_kv_get_num`, `forge_kv_set_num` (13 tools).
 All take JSON args and return real data from the sandbox / profiler
-/ optimizer / KV store, not canned strings. `forge_run` wires the
-ForgeLang bridge in, same as `forge run`, and takes an optional
-`caps` object (same shape as a caps file).
+/ optimizer / KV store, not canned strings. A tool that cannot run
+(bad arguments, unknown function, unparsable WAT) returns a result
+with `isError: true` and `{"error": "..."}`. `forge_run`,
+`forge_run_multi` and `forge_run_cases` take inline WAT text in
+`source` / `sources` instead of a file, and wire the ForgeLang bridge
+to the session, so guests call the functions defined with
+`forge_eval` (compiled ones when swapped). `forge_run` takes an
+optional `caps` object (same shape as a caps file). `forge_profile`
+reports the session's functions once `forge_eval` has run;
+`forge_list_functions` gives signatures and which are compiled.
 

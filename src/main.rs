@@ -5,6 +5,8 @@
 mod app;
 mod caps;
 mod cases;
+mod codegen;
+mod eval;
 mod kv;
 mod lang;
 mod mcp;
@@ -93,6 +95,37 @@ enum Commands {
     },
     /// One-command end-to-end demo
     Demo,
+    /// Define, test and (when hot) optimize ForgeLang functions in one step
+    ///
+    /// Example: forge eval -e 'fn sq(n: int) -> int = n * n' --args '[7]'
+    Eval {
+        /// ForgeLang source file (or use -e)
+        file: Option<String>,
+        /// Inline ForgeLang source
+        #[arg(short = 'e', long = "expr")]
+        source: Option<String>,
+        /// Function to run (default: the source's entry function)
+        #[arg(long = "fn")]
+        function: Option<String>,
+        /// Arguments for one call, as a JSON array, e.g. '[[1,2,3], "x"]'
+        #[arg(long)]
+        args: Option<String>,
+        /// Test cases: JSON file with [{"args": [...], "expect": ...}] or {"cases": [...]}
+        #[arg(long)]
+        cases: Option<String>,
+        /// auto (compile when hot and cases pass), always, never
+        #[arg(long, default_value = "auto")]
+        optimize: String,
+        #[arg(long)]
+        max_steps: Option<u64>,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Print the full JSON result (what forge_eval returns over MCP)
+        #[arg(long)]
+        json: bool,
+    },
     /// MCP server over stdio (JSON-RPC 2.0)
     Serve,
 }
@@ -229,14 +262,7 @@ pub fn fmt_args(args: &[Value]) -> String {
     }
 }
 
-pub fn value_to_json(v: &Value) -> serde_json::Value {
-    match v {
-        Value::Int(n) => serde_json::json!(*n),
-        Value::Float(x) => serde_json::json!(*x),
-        Value::Str(s) => serde_json::json!(s),
-        Value::Arr(a) => serde_json::json!(a.iter().map(value_to_json).collect::<Vec<_>>()),
-    }
-}
+pub use eval::value_to_json;
 
 fn hand_call(name: &str, arg: &[Value]) -> Value {
     match (name, arg) {
@@ -421,7 +447,9 @@ fn print_bench_table(rows: &[BenchRow]) {
             opt_vs_hand
         );
     }
-    println!("hand-written = same algorithm, written by hand in Rust. opt/hand near 1.0 means the generated code is as fast as hand-written Rust.");
+    println!("hand-written = same algorithm, written by hand in Rust, with no limits. Compiled ForgeLang counts every call and loop");
+    println!("iteration against its step budget (so it cannot hang, and so the proof can compare step counts), which costs");
+    println!("a few ns per step and blocks some loop optimizations: opt/hand is the price of that guarantee.");
     if rows.iter().any(|r| r.error.is_some()) {
         println!("note: optimized column is n/a when self-optimization cannot run (e.g. rustc not on PATH). Install Rust to enable `forge optimize`; sandbox, profiler and hand-written bench still work.");
     }
@@ -575,7 +603,7 @@ fn run_demo() {
     println!();
     println!("== 5. MCP + KV + watch (v0.4) ==");
     println!("Run `forge serve` and send JSON-RPC over stdio.");
-    println!("Tools: forge_run, forge_run_multi, forge_run_cases, forge_profile, forge_optimize, forge_bench, forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list, forge_kv_get_num, forge_kv_set_num");
+    println!("Tools: forge_eval, forge_run, forge_run_multi, forge_run_cases, forge_profile, forge_optimize, forge_bench, forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list, forge_kv_get_num, forge_kv_set_num");
     println!("Try: forge kv set hello world && forge kv get hello && forge kv list");
     println!("Try: forge kv set-num 3 99 && forge kv get-num 3");
     println!("Try: forge watch examples/fib.forge --once");
@@ -631,10 +659,91 @@ fn run_demo() {
     println!("Try: forge run-multi examples/hello.wat examples/bridge.wat");
     println!("Try: forge run examples/case_runner.wat --cases examples/bridge_cases.json");
     println!();
+    demo_agent_loop();
+    println!();
     println!(
         "Demo done. Try: forge run examples/bridge.wat | forge bench | forge optimize --fn sum"
     );
     let _ = std::io::stdout().flush();
+}
+
+/// Section 8: what an agent sees through forge_eval (the same call path
+/// as the MCP tool): a compile error, failing cases, a fix, then the
+/// function gets hot and is proven and compiled.
+fn demo_agent_loop() {
+    println!("== 8. The agent loop (forge_eval): write, test, fix, get it compiled ==");
+    let mut app = ForgeApp::new();
+    let cases = serde_json::json!([
+        {"args": ["hello world"], "expect": 2},
+        {"args": ["  spaced   out  "], "expect": 2},
+        {"args": [""], "expect": 0}
+    ]);
+    let attempts = [
+        (
+            "attempt 1",
+            "fn words(s: str) -> int = {\n  let n = 0; let i = 0; let prev = 32;\n  while i < len(s) {\n    let c = code(s, i);\n    if c != 32 && prev == 32 { n += 1; }\n    prev = c; i = i + 1;\n  }\n  n\n}",
+        ),
+        (
+            "attempt 2",
+            "fn words(s: str) -> int = {\n  let n = 0; let i = 0;\n  while i < len(s) { if code(s, i) == 32 { n = n + 1; } i = i + 1; }\n  n + 1\n}",
+        ),
+        (
+            "attempt 3",
+            "fn words(s: str) -> int = {\n  let n = 0; let i = 0; let prev = 32;\n  while i < len(s) {\n    let c = code(s, i);\n    if c != 32 && prev == 32 { n = n + 1; }\n    prev = c; i = i + 1;\n  }\n  n\n}",
+        ),
+    ];
+    for (label, src) in attempts {
+        let req = eval::EvalRequest {
+            source: Some(src.to_string()),
+            cases: serde_json::from_value(cases.clone()).ok(),
+            ..Default::default()
+        };
+        let out = eval::eval(&mut app, &req);
+        println!("-- {label}: ok={}", out["ok"]);
+        for line in eval::render_text(&out).lines() {
+            if !line.starts_with("next:")
+                && !line.starts_with("defined")
+                && !line.starts_with("replaced")
+            {
+                println!("   {line}");
+            }
+        }
+    }
+    let big = vec!["lorem ipsum dolor"; 4000].join(" ");
+    for i in 1..=2 {
+        let req = eval::EvalRequest {
+            function: Some("words".into()),
+            args: Some(vec![serde_json::json!(big)]),
+            ..Default::default()
+        };
+        let out = eval::eval(&mut app, &req);
+        let r = &out["results"][0];
+        println!(
+            "-- big input, call {i}: words(<{} bytes>) = {} in {} ({}); optimization: {}",
+            big.len(),
+            r["result"],
+            r["time"].as_str().unwrap_or(""),
+            r["engine"].as_str().unwrap_or(""),
+            out["optimization"]["status"].as_str().unwrap_or("")
+        );
+        if let Some(p) = out["optimization"].get("proof").filter(|_| i == 1) {
+            println!(
+                "   proof: {} inputs agreed (plus {} where both engines failed the same way), {} mismatches",
+                p["passed_inputs"], p["both_failed"], p["mismatches"]
+            );
+        }
+        if let Some(b) = out["optimization"].get("benchmark") {
+            println!(
+                "   benchmark: interpreted {} -> compiled {} ({}x)",
+                b["interpreted"].as_str().unwrap_or(""),
+                b["compiled"].as_str().unwrap_or(""),
+                b["speedup"]
+            );
+        }
+    }
+    println!(
+        "Try: forge eval -e 'fn sq(n: int) -> int = n * n' --args '[7]'   (or forge_eval over MCP)"
+    );
 }
 
 fn main() {
@@ -948,12 +1057,16 @@ fn main() {
             match app.optimize(&function) {
                 Ok(rep) => {
                     println!("function: {}", rep.function);
+                    println!("status: {}", rep.status.name());
+                    if let Some(r) = &rep.reason {
+                        println!("reason: {r}");
+                    }
                     println!(
-                        "proof: tested={} (incl. {} large), skipped={} (interpreter rejected, e.g. division by zero), mismatches={}",
-                        rep.tested, rep.large_tested, rep.skipped, rep.mismatches
+                        "proof (seed {}): agreed on {} inputs (incl. {} large), both engines failed the same way on {}, inconclusive {}, mismatches {}",
+                        rep.seed, rep.tested, rep.large_tested, rep.both_error, rep.skipped, rep.mismatches
                     );
-                    if !rep.mismatch_examples.is_empty() {
-                        println!("mismatch examples: {:?}", rep.mismatch_examples);
+                    for m in &rep.mismatch_examples {
+                        println!("  mismatch: {}", m.describe());
                     }
                     println!("swapped: {}", rep.swapped);
                     println!("before: {} per call", fmt_ns(rep.before_ns_per_call));
@@ -980,6 +1093,66 @@ fn main() {
                     eprintln!("error: {e}");
                     std::process::exit(1);
                 }
+            }
+        }
+        Some(Commands::Eval {
+            file,
+            source,
+            function,
+            args,
+            cases,
+            optimize,
+            max_steps,
+            timeout_ms,
+            seed,
+            json,
+        }) => {
+            let fail = |m: String| -> ! {
+                eprintln!("error: {m}");
+                std::process::exit(1)
+            };
+            let source = match (source, file) {
+                (Some(s), None) => Some(s),
+                (None, Some(f)) => Some(
+                    std::fs::read_to_string(&f)
+                        .unwrap_or_else(|e| fail(format!("cannot read {f}: {e}"))),
+                ),
+                (None, None) => None,
+                (Some(_), Some(_)) => fail("give a FILE or -e SOURCE, not both".into()),
+            };
+            let args = args.map(|a| match serde_json::from_str::<serde_json::Value>(&a) {
+                Ok(serde_json::Value::Array(v)) => v,
+                Ok(other) => vec![other],
+                Err(e) => fail(format!("--args is not JSON: {e}")),
+            });
+            let cases = cases.map(|p| {
+                let text = std::fs::read_to_string(&p)
+                    .unwrap_or_else(|e| fail(format!("cannot read {p}: {e}")));
+                let j: serde_json::Value = serde_json::from_str(&text)
+                    .unwrap_or_else(|e| fail(format!("{p} is not JSON: {e}")));
+                let arr = j.get("cases").cloned().unwrap_or(j);
+                serde_json::from_value::<Vec<eval::CaseSpec>>(arr)
+                    .unwrap_or_else(|e| fail(format!("bad cases in {p}: {e}")))
+            });
+            let req = eval::EvalRequest {
+                source,
+                function,
+                args,
+                cases,
+                optimize: Some(optimize),
+                max_steps,
+                timeout_ms,
+                seed,
+            };
+            let mut app = ForgeApp::new();
+            let out = eval::eval(&mut app, &req);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            } else {
+                print!("{}", eval::render_text(&out));
+            }
+            if out["ok"] != serde_json::json!(true) {
+                std::process::exit(2);
             }
         }
         Some(Commands::Serve) => {
