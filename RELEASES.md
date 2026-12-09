@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh
 ```
 
 That detects Linux/macOS + x86_64/arm64, downloads the matching asset
-for the latest release (falling back to v0.5.0 if the Releases API is
+for the latest release (falling back to v0.6.0 if the Releases API is
 unreachable), and installs to `$HOME/.local/bin` (no sudo). Windows:
 download `forge-windows-x86_64.zip` from the Releases page and put
 `forge.exe` on your PATH.
@@ -30,7 +30,18 @@ sh install.sh --from-file ./forge-linux-x86_64.tar.gz
 # or: FORGE_INSTALL_FROM_FILE=./forge-linux-x86_64.tar.gz sh install.sh
 ```
 
-## v0.6.0 (2026-12-09, tag `v0.6.0` — pending)
+## Unreleased
+
+- Compiled libraries are written to the per-user cache dir
+  (`~/.cache/forge-zero/opt` on Linux, `~/Library/Caches/forge-zero/opt`
+  on macOS, `%LOCALAPPDATA%\forge-zero\opt` on Windows) or
+  `$FORGE_OPT_DIR`, instead of `.forge/opt/` in the current directory.
+- `forge eval` no longer prints an empty `proof: 0 inputs` line when
+  no proof ran.
+- MIT `LICENSE` file; internal docs moved to `docs/`; README rewritten
+  for new users.
+
+## v0.6.0 (2026-12-09, tag `v0.6.0`, released)
 
 The agent loop: an agent with only `forge serve` can write a function,
 test it, fix it from the errors, and get it compiled, in one tool.
@@ -80,11 +91,11 @@ test it, fix it from the errors, and get it compiled, in one tool.
 - Multi-guest: `forge run-multi a.wat b.wat`, each guest isolated (own KV, fuel, memory).
 - Test cases: `forge run guest.wat --cases cases.json`, pass/fail per case, exit 1 on failure.
 - 66 tests passing (50 unit + 16 integration). Binary 3.6 MB.
-- The `watch_once_optimizes` flake is fixed (see V1_PLAN.md).
+- The `watch_once_optimizes` flake is fixed (see docs/V1_PLAN.md).
 
 ## v0.4.0 (2026-12-09, tag `v0.4.0`, released — Latest at the time)
 
-What changed vs v0.3.0 (numbers copied from BENCHMARKS.md, same machine):
+What changed vs v0.3.0 (numbers copied from docs/BENCHMARKS.md, same machine):
 
 - Persistent numeric KV: `forge kv set-num 3 99` / `forge kv get-num 3`,
   same `.forge/kv.json` as string KV (two-section format; old flat
@@ -104,9 +115,9 @@ What changed vs v0.3.0 (numbers copied from BENCHMARKS.md, same machine):
 - 50 tests passing (39 unit + 11 integration). `forge bench`:
   fib 193 ms -> 412 us, 468x, opt/hand 1.02x.
 
-## v0.2.0 (2026-12-08, tag `v0.2.0` — pending, see RELEASE_CHECKLIST.md)
+## v0.2.0 (2026-12-08, tag `v0.2.0`)
 
-What changed vs v0.1.0 (numbers copied from BENCHMARKS.md, same machine):
+What changed vs v0.1.0 (numbers copied from docs/BENCHMARKS.md, same machine):
 
 - String support for guests and KV: `host.log_str`, `kv_put_str`,
   `kv_get_str`, `main_str` string return. New example

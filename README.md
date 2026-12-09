@@ -1,88 +1,131 @@
 # Forge Zero
 
-**A self-optimizing WASM sandbox for agents. One binary, local only, no cloud.**
+**A local sandbox where AI agents can run code safely, and where code that runs often gets compiled for speed, but only after a test proves the compiled version gives the same answers.**
 
-Run untrusted agent code in a sandbox. Forge finds the hot function, rewrites it to Rust, proves the rewrite matches on 1000+ inputs, and hot-swaps it live — only if the proof passes.
+One binary (`forge`), no cloud, no account. Use it from the command line, or plug it into Claude Code, Claude Desktop or any other MCP client so an agent can write, test and run code with it.
 
-## Try it
+> **Status: experimental (v0.6).** It works and is tested, but the language is new and small, and the interfaces may change between versions. Linux x86_64 is tested the most; the macOS and Windows builds compile in CI but get less use. Please [open an issue](https://github.com/asgerami/forge-zero/issues) if something breaks.
+
+## What it gives you
+
+- **A WASM sandbox.** Run a `.wat` or `.wasm` program you don't trust. It gets a fuel limit (an infinite loop is stopped, not left hanging) and a 16 MiB memory limit. It can't touch files, the network or environment variables unless you grant them, one directory or hostname at a time.
+- **ForgeLang, a small language for agents.** An agent writes a function, runs it against test cases, and gets back pass/fail per case or an error with a line, a column and a hint for fixing it. Every call has limits on steps, recursion depth, time and memory, so a bad function returns an error instead of freezing or crashing anything.
+- **Compilation with a proof.** When a ForgeLang function gets hot, Forge translates it to Rust and compiles it. It then runs the compiled and interpreted versions side by side on your test cases plus 1000 generated inputs. Only if every answer matches does the compiled version replace the interpreted one; on functions that do real work it is typically 100–400x faster.
+
+## Quick start
+
+Install the latest release (Linux or macOS; installs to `~/.local/bin`, no sudo, no Rust needed):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh | sh
+```
+
+On Windows, download `forge-windows-x86_64.zip` from [Releases](https://github.com/asgerami/forge-zero/releases) and put `forge.exe` on your PATH.
+
+Check it works, then watch the whole tour (sandbox, a runaway loop being stopped, a function compiled after a proof, an agent fixing its own mistakes):
+
+```bash
+forge --version
 forge demo
 ```
 
-That installs `forge 0.6.0` to `$HOME/.local/bin`, no sudo, no Rust needed. Then `forge demo` runs the whole story in a few seconds: a sandbox guest, a loop-bomb killed by fuel, fib optimized with proof, a benchmark table, and an agent writing, fixing and getting a function compiled through `forge_eval`.
+Compiling functions needs `rustc` on your PATH ([rustup.rs](https://rustup.rs)). Without it, everything still runs in the interpreter and Forge reports that compilation is unavailable.
 
-Or download your platform from [Releases](https://github.com/asgerami/forge-zero/releases):
-`forge-linux-x86_64.tar.gz` · `forge-macos-arm64.tar.gz` · `forge-windows-x86_64.zip`
+## Use it from an AI agent (MCP)
 
-## For agents: write, test, fix, get it compiled — one tool
+`forge serve` is an [MCP](https://modelcontextprotocol.io) server over stdio.
 
-`forge serve` is an MCP server. Its main tool, `forge_eval`, takes ForgeLang source plus test cases and returns per-case results. If something is wrong, it tells the agent exactly what:
-
-```jsonc
-// forge_eval {"source": "fn words(s: str) -> int = { ... n += 1; ... }", "cases": [{"args": ["hello world"], "expect": 2}]}
-{"ok": false, "stage": "compile", "errors": [{"line": 5, "column": 34,
-  "message": "compound assignment `+=` is not supported", "hint": "write it out: x = x + 1;"}]}
-
-// fixed, but a logic bug: each case shows result vs expect
-{"ok": false, "summary": {"cases": 3, "passed": 1, "failed": 2},
- "results": [{"args": ["  spaced   out  "], "result": 8, "expect": 2, "passed": false}, ...]}
-
-// runtime errors come with a call trace and a hint
-{"error": {"kind": "depth_limit", "message": "recursion depth exceeded (limit 2000)",
-  "trace": ["down(-1995)", "down(-1994)", ...], "hint": "recursion went too deep; check the base case, ..."}}
-
-// correct, and once the function is hot (20 ms interpreted) it is proven and compiled
-{"ok": true, "optimization": {"status": "swapped",
-  "proof": {"passed_inputs": 838, "both_failed": 171, "mismatches": 0, "seed": 1311768467463790320},
-  "benchmark": {"interpreted": "32.39 ms", "compiled": "72.7 us", "speedup": 445.4}}}
-```
-
-Functions stay defined for the server's lifetime, can call each other, and are used by WASM guests through `host.forge_call`. Nothing the agent writes can hang or crash the host: every call has a step budget, a recursion limit, a wall-clock timeout and size limits, in the interpreter and in compiled code alike. The compiled version must give identical results and step counts to the interpreter on the agent's own cases plus 1000 seeded, type-driven inputs before it is swapped in. A compiled function is dropped automatically when it, or a function it calls, is redefined.
-
-The same thing from the shell:
+**Claude Code:**
 
 ```bash
-forge eval examples/words.forge --cases examples/words_cases.json
-forge eval -e 'fn sq(n: int) -> int = n * n' --args '[7]' --json
+claude mcp add forge-zero -- forge serve
 ```
 
-## What it does
+**Claude Desktop:** add this to `claude_desktop_config.json` (Settings → Developer → Edit Config), using the full path from `which forge`:
 
-- **Sandbox:** WASM guests run with fuel limits, a 16 MiB memory limit, and a small host allow-list. No filesystem, no network, no environment access.
-- **Profile:** ForgeLang functions are timed, hottest first.
-- **Prove, then swap:** the hot function is transpiled to Rust, compiled, and tested against the interpreter on 1000+ inputs. Any mismatch, no swap.
-- **Bridge:** a WASM guest can call a ForgeLang function through `host.forge_call`, and get the optimized version after a hot-swap.
-- **Capabilities:** a run can be given a manifest (`--caps caps.json`) allowing one directory for fs, listed hostnames for plain HTTP, and listed env vars. Without it, no fs, no network, no env.
-- **Multi-guest and cases:** run several guests in one process, each with its own KV (`forge run-multi`), and run a guest against test cases (`forge run guest.wat --cases cases.json`).
-
-```bash
-forge run examples/hello.wat
-forge run examples/fs.wat --caps examples/caps.json   # scoped fs: write/read ./examples/guest-data only
-forge run examples/rust-guest/guest.wasm              # Rust guest compiled to wasm32
-forge run-multi examples/hello.wat examples/bridge.wat
-forge run examples/case_fib.wat --cases examples/fib_cases.json
-forge run examples/bridge.wat        # guest calls fib(10), sum(100), gcd(1071,462)
-forge profile
-forge optimize --fn fib
-forge bench                          # interpreted / optimized / hand-written Rust
-forge kv set hello world && forge kv get hello
-forge kv set-num 3 99 && forge kv get-num 3
-forge watch examples/fib.forge --once
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | forge serve
+```json
+{
+  "mcpServers": {
+    "forge-zero": { "command": "/home/you/.local/bin/forge", "args": ["serve"] }
+  }
+}
 ```
 
-Optimizing needs `rustc` on PATH (without it, `forge_eval` still runs everything in the interpreter and says optimization is unavailable). Everything else — run, demo, bench, kv, serve — works without Rust.
+**Any other MCP client:** run `forge serve` as a stdio server.
 
-## ForgeLang
+Then ask the agent something like *"Use forge_eval to write a function that converts an integer to a Roman numeral, with tests."*
 
-A small, strict language for the functions Forge runs and optimizes: `int` (64-bit, wrapping), `float`, `str`, and arrays `[T]`, any number of parameters, any of them as return values. Blocks end in their value; `if` is an expression; `while` is the loop.
+### The tools
+
+| Tool | What it does |
+|---|---|
+| `forge_eval` | **Start here.** Define ForgeLang functions, run them on arguments or test cases, get per-case results or fixable errors, and get hot functions compiled. |
+| `forge_list_functions` | Functions defined so far, with signatures and whether each is compiled. |
+| `forge_profile` | Calls and time per function, hottest first. |
+| `forge_optimize` | Prove and compile one function now, without waiting for it to get hot. |
+| `forge_run` / `forge_run_multi` / `forge_run_cases` | Run WASM guests (inline WAT text or a file) in the sandbox, alone, several at once, or against test cases. |
+| `forge_kv_get` / `forge_kv_set` / `forge_kv_list` / `forge_kv_get_num` / `forge_kv_set_num` | A small key-value store that persists in `.forge/kv.json` in the server's working directory. |
+| `forge_bench` | Built-in benchmark: interpreted vs compiled vs hand-written Rust. |
+
+Functions an agent defines stay defined until the server stops, can call each other, and can be called from WASM guests.
+
+## Walkthrough: write, test, fix
+
+`forge eval` on the command line is the same as the `forge_eval` tool. Here is a function with a mistake in it (`count.forge`):
+
+```forge
+fn count_words(s: str) -> int = {
+  let n = 0; let i = 0; let in_word = 0;
+  while i < len(s) {
+    if substr(s, i, 1) == " " { in_word = 0; } else { if in_word == 0 { n += 1; in_word = 1; } }
+    i = i + 1;
+  }
+  n
+}
+```
+
+And some tests (`cases.json`):
+
+```json
+[{"args": ["hello world"], "expect": 2}, {"args": ["  spaced   out  "], "expect": 2}, {"args": [""], "expect": 0}]
+```
+
+```console
+$ forge eval count.forge --cases cases.json
+compile error: 1 error in the source; nothing was defined
+error: compound assignment `+=` is not supported
+ --> line 4, column 75
+  |
+4 |     if substr(s, i, 1) == " " { in_word = 0; } else { if in_word == 0 { n += 1; in_word = 1; } }
+  |                                                                           ^^
+hint: write it out: x = x + 1;
+```
+
+After changing `n += 1` to `n = n + 1`:
+
+```console
+$ forge eval count.forge --cases cases.json --optimize always
+defined: count_words
+fn count_words(s: str) -> int
+PASS ("hello world") = 2 (expected 2)  [12 steps, 27.3 us, interpreter]
+PASS ("  spaced   out  ") = 2 (expected 2)  [17 steps, 6.8 us, interpreter]
+PASS ("") = 0 (expected 0)  [1 steps, 750 ns, interpreter]
+3 cases: 3 passed, 0 failed, 0 errors
+optimization: swapped
+  proof: 1011 inputs agreed, 0 failed in both engines, 0 mismatches (seed 1311768467463790320)
+  benchmark ["  spaced   oput  "]: interpreted 7.1 us -> compiled 310 ns (22.9x)
+```
+
+`--optimize always` compiles right away. The default, `auto`, compiles a function once it has spent 20 ms in the interpreter and its cases pass. The benchmark uses the heaviest input from the proof, which can be a generated variation of one of yours; on tiny inputs like these the speedup is modest, and it grows with the work per call (see [Numbers](#numbers)). Add `--json` to see exactly what an agent receives. A wrong answer shows the result next to the expected value; a runtime error (division by zero, index out of bounds, recursion too deep, step limit) comes with a call trace and a hint.
+
+## ForgeLang in two minutes
+
+Types: `int` (64-bit, wrapping), `float`, `str`, and arrays like `[int]`, `[str]`, `[[int]]`. Functions take any number of parameters. A block's last expression is its value, `if` is an expression, and `while` is the only loop.
 
 ```forge
 fn fib(n: int) -> int = if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
 
-fn isort(xs: [int]) -> [int] = {
+fn insertion_sort(xs: [int]) -> [int] = {
   let i = 1;
   while i < len(xs) {
     let x = xs[i]; let j = i - 1;
@@ -96,7 +139,7 @@ fn isort(xs: [int]) -> [int] = {
 fn caesar(s: str, k: int) -> str = {
   let out = ""; let i = 0;
   while i < len(s) {
-    let c = code(s, i);
+    let c = code(s, i);   // byte value at index i
     out = out + if c >= 97 && c <= 122 { chr((c - 97 + k) % 26 + 97) } else { substr(s, i, 1) };
     i = i + 1;
   }
@@ -104,41 +147,126 @@ fn caesar(s: str, k: int) -> str = {
 }
 ```
 
-Builtins: `len`, `push`, `sum_arr`, `mean_arr`, `abs`, `min`, `max`, `int`, `float`, `str`, and for strings (byte-indexed) `code`, `chr`, `substr`, `find`. Mistakes are compile errors with a line, column and hint (unknown names come with "did you mean"), not silent zeros. See `examples/words.forge`, `examples/v03.forge` and `examples/bridge.wat`.
+- Variables: `let x = 1;` or `let x: float = 1.0;`, assignment `x = x + 1;`, array elements `xs[i] = v;`. Booleans are `true` / `false` (stored as ints). Comments: `//`.
+- Builtins: `len`, `push`, `sum_arr`, `mean_arr`, `abs`, `min`, `max`, the conversions `int`, `float`, `str`, and for strings (indexed by byte) `code`, `chr`, `substr`, `find`.
+- Not supported (yet): `for` loops, `+=`, maps, structs, closures, `'c'` character literals. The compiler points these out with a suggested rewrite.
+- Default limits per call: 100 million steps, recursion depth 2000, 10 seconds, 16 MiB strings, 4 million array elements. `forge eval --max-steps` and `--timeout-ms` change them.
+
+More examples: [`examples/words.forge`](examples/words.forge), [`examples/fib.forge`](examples/fib.forge), [`examples/v03.forge`](examples/v03.forge), and the 24 reference solutions in [`bench/agent/tasks.json`](bench/agent/tasks.json).
+
+## Running WASM guests
+
+```console
+$ forge run examples/hello.wat
+result: 99
+export: main
+boot: 0.45 ms
+fuel: 124/1000000
+logs: [42]
+kv: {3: 99}
+wall: 1.46 ms
+
+$ forge run examples/loop_bomb.wat
+error: out of fuel (guest trapped: all fuel consumed by WebAssembly)
+```
+
+A guest gets only what the host gives it: logging, a key-value store, string input/output, and `host.forge_call` to call ForgeLang functions (the compiled version once there is one). Everything else is off unless a capability manifest turns it on:
+
+```json
+{"fs": {"allowed_dir": "./examples/guest-data", "read": true, "write": true},
+ "env": {"allowed": ["FORGE_MODE"]},
+ "network": {"allowed_hosts": ["example.com"]}}
+```
+
+```bash
+forge run examples/fs.wat --caps examples/caps.json        # file access inside ./examples/guest-data only
+forge run-multi examples/hello.wat examples/bridge.wat     # several guests, each with its own memory, fuel and KV
+forge run examples/case_fib.wat --cases examples/fib_cases.json
+forge run examples/rust-guest/guest.wasm                   # Rust compiled to wasm32-unknown-unknown
+```
+
+The guest-side protocol (string I/O, the bridge, capabilities) is documented in [`skills/forge-zero/SKILL.md`](skills/forge-zero/SKILL.md).
+
+## How safe is it?
+
+- **WASM guests** run in [wasmi](https://github.com/wasmi-labs/wasmi), a pure-Rust interpreter, with fuel and memory limits and only the host functions listed above. This is the strongest boundary in Forge.
+- **ForgeLang** is interpreted with step, depth, time and size limits. It has no I/O at all: no files, no network, no system calls.
+- **Compiled ForgeLang** runs as native code inside the `forge` process. The code generated from your function is safe Rust (bounds-checked, no I/O) and keeps the same step limits; `unsafe` appears only in the small fixed wrapper that passes arguments across the library boundary. Panics are caught at that boundary and returned as errors. It is checked against the interpreter by testing (your cases plus 1000 seeded inputs, matching both results and step counts), not by a formal proof, so treat "proven" as "very well tested". If you don't want native code at all, use `optimize: "never"`.
+- Forge is a local tool for a single user. It has not had a security audit; don't expose `forge serve` to people you don't trust.
 
 ## Numbers
 
-From `forge bench` on this machine (4 CPUs, Rust 1.97), v0.6.0. Binary 4.0 MB, sandbox boot 0.06 ms.
+From `forge bench` on a 4-CPU Linux VM with Rust 1.97, v0.6.0. Binary 4.0 MB, sandbox start 0.06 ms.
 
-| function | interpreted | compiled | hand-written | speedup |
+| function | interpreted | compiled | hand-written Rust | speedup |
 |---|---|---|---|---|
 | fib(25) | 106 ms | 609 us | 209 us | 175x |
 | sum(10000) | 2.14 ms | 7.0 us | 1.4 us | 307x |
 | float_sum(1000) | 222 us | 2.2 us | 519 ns | 100x |
 | `words` on 72 KB of text (from `forge demo`) | 32 ms | 73 us | — | 445x |
 
-Speedup is interpreter vs compiled Rust; the interpreter is a plain tree-walker. The hand-written column is the same algorithm in Rust with no limits. Compiled ForgeLang is 2–5x slower than that because it counts every call and loop iteration against the step budget, which is what makes it impossible for agent code to hang the host and lets the proof compare step counts. Full output and caveats: [BENCHMARKS.md](BENCHMARKS.md).
+Speedup is compiled vs interpreted. Compiled ForgeLang is 2–5x slower than the same algorithm written by hand in Rust, because it counts every call and loop iteration against the step limit; that is what lets the proof compare step counts and keeps compiled code from running forever. Full output: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## Limitations
+
+- ForgeLang is small (see above), and agents need a turn or two to learn it. The compiler's hints help, but expect some fix-up rounds.
+- Functions that take nested arrays (`[[int]]`) run in the interpreter but are not compiled yet.
+- Compiling needs `rustc` on PATH and takes about a second per function.
+- MCP over stdio only; no HTTP transport yet.
+- Plain HTTP only for guest network access (no TLS).
+
+## Command reference
+
+| Command | What it does |
+|---|---|
+| `forge eval [FILE] [-e SRC] [--cases FILE] [--args JSON]` | Define, test and (when hot) compile ForgeLang functions |
+| `forge serve` | MCP server over stdio |
+| `forge run GUEST [--caps FILE] [--cases FILE] [--persistent-kv]` | Run a WASM guest in the sandbox |
+| `forge run-multi A B ...` | Run several guests, each isolated |
+| `forge profile` / `forge optimize --fn NAME` | Profile, or prove and compile, functions in a `.forge` file (`--file`) |
+| `forge watch FILE [--once]` | Re-profile and compile hot functions whenever the file changes |
+| `forge kv set/get/list/set-num/get-num` | The persistent key-value store |
+| `forge bench` / `forge demo` | Benchmark table / guided tour |
+
+`forge <command> --help` lists every option.
+
+**Environment variables:** `FORGE_KV_PATH` (where the KV store lives, default `.forge/kv.json` in the current directory), `FORGE_PERSISTENT_KV=1` (guests use the persistent store), `FORGE_OPT_DIR` (where compiled libraries go, default `~/.cache/forge-zero/opt`; old ones are deleted after an hour), `RUSTC` (the compiler to use).
 
 ## Build from source
 
 ```bash
-curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal
-export PATH="$HOME/.cargo/bin:$PATH"
-cargo build --release   # use -j1 if memory is tight
+git clone https://github.com/asgerami/forge-zero && cd forge-zero
+cargo build --release          # add -j1 if memory is tight
 ./target/release/forge demo
 ```
 
-Tests: `cargo test -j1` — 105 tests, 88 unit + 17 integration.
+Run the checks CI runs:
 
-## Docs
+```bash
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -j1
+```
 
-- [BENCHMARKS.md](BENCHMARKS.md) — real benchmark output
-- [RELEASES.md](RELEASES.md) — release notes and asset names
-- [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) — how releases are made
-- `skills/forge-zero/SKILL.md` — using Forge Zero from an agent, including its 13 MCP tools
+Project layout:
 
-## Roadmap
+| Path | Contents |
+|---|---|
+| `src/sandbox.rs`, `src/caps.rs` | WASM sandbox, host functions, capability manifests |
+| `src/lang.rs` | ForgeLang parser, checker and interpreter |
+| `src/codegen.rs`, `src/optimizer.rs` | Rust code generation, compiling, the proof, hot-swapping |
+| `src/app.rs`, `src/eval.rs` | Session state and `forge_eval` |
+| `src/mcp.rs` | The MCP server |
+| `examples/` | Sample guests, ForgeLang programs, test cases |
+| `bench/agent/` | A harness that measures how well a real model does with `forge_eval` on 24 tasks |
+| `skills/forge-zero/SKILL.md` | Instructions for agents using Forge Zero |
+| `docs/` | Benchmarks, release process, the 1.0 plan |
 
-- v0.7 Agent API: `forge serve --http`, Python and JavaScript clients, MCP parity
-- ForgeLang: `for` loops, maps, structs; shrinking of proof counterexamples
-- `forge watch` via inotify instead of polling every 500 ms
+## More
+
+- [RELEASES.md](RELEASES.md): release notes
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): full benchmark output
+- [docs/V1_PLAN.md](docs/V1_PLAN.md): where this is headed
+- [bench/agent/README.md](bench/agent/README.md): the agent benchmark
+
+## License
+
+MIT, see [LICENSE](LICENSE).

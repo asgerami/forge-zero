@@ -528,3 +528,64 @@ fn eval_defines_tests_and_reports_errors_via_cli() {
         "{s}"
     );
 }
+
+#[test]
+fn agent_bench_reference_solutions_pass() {
+    // Every task in the agent benchmark must be solvable in ForgeLang:
+    // its reference solution passes its examples and hidden cases.
+    let bin = forge_bin();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(root.join("bench/agent/tasks.json")).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let tasks = doc["tasks"].as_array().unwrap();
+    assert!(tasks.len() >= 20);
+    let dir = std::env::temp_dir().join(format!("forge-bench-check-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for t in tasks {
+        let id = t["id"].as_str().unwrap();
+        let src: Vec<&str> = t["reference"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_str().unwrap())
+            .collect();
+        let mut cases = t["examples"].as_array().unwrap().clone();
+        cases.extend(t["hidden"].as_array().unwrap().iter().cloned());
+        let cases_path = dir.join(format!("{id}.json"));
+        std::fs::write(
+            &cases_path,
+            serde_json::json!({ "cases": cases }).to_string(),
+        )
+        .unwrap();
+        let function = t["signature"]
+            .as_str()
+            .unwrap()
+            .split('(')
+            .next()
+            .unwrap()
+            .trim();
+        let out = Command::new(&bin)
+            .args([
+                "eval",
+                "-e",
+                &src.join("\n"),
+                "--fn",
+                function,
+                "--optimize",
+                "never",
+                "--json",
+                "--cases",
+            ])
+            .arg(&cases_path)
+            .output()
+            .unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{id}: bad output ({e}): {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(j["ok"], serde_json::json!(true), "{id}: {j:#}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

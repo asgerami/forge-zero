@@ -29,7 +29,7 @@ use optimizer::fmt_ns;
 #[command(
     name = "forge",
     version,
-    about = "Forge Zero: self-optimizing WASM sandbox for agents"
+    about = "Forge Zero: a local sandbox where AI agents run code safely, and hot functions get compiled after a proof"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -484,7 +484,7 @@ const LOOP_BOMB_WAT: &str =
 
 fn run_demo() {
     println!(
-        "Forge Zero {} -- self-optimizing WASM sandbox for agents",
+        "Forge Zero {} -- safe code runner for agents, with proven self-optimization",
         env!("CARGO_PKG_VERSION")
     );
     println!("Local only. Single binary. No cloud. No network.");
@@ -581,7 +581,7 @@ fn run_demo() {
         }
     }
     println!();
-    println!("== 3b. v0.3: float / string / array optimization ==");
+    println!("== 3b. Float / string / array optimization ==");
     for fname in ["float_sum", "str_len", "arr_total"] {
         match app.optimize(fname) {
             Ok(rep) => {
@@ -601,14 +601,14 @@ fn run_demo() {
     let rows = bench_all(&mut app);
     print_bench_table(&rows);
     println!();
-    println!("== 5. MCP + KV + watch (v0.4) ==");
+    println!("== 5. MCP + KV + watch ==");
     println!("Run `forge serve` and send JSON-RPC over stdio.");
     println!("Tools: forge_eval, forge_run, forge_run_multi, forge_run_cases, forge_profile, forge_optimize, forge_bench, forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list, forge_kv_get_num, forge_kv_set_num");
     println!("Try: forge kv set hello world && forge kv get hello && forge kv list");
     println!("Try: forge kv set-num 3 99 && forge kv get-num 3");
     println!("Try: forge watch examples/fib.forge --once");
     println!();
-    println!("== 6. WASM -> ForgeLang bridge (v0.4) ==");
+    println!("== 6. WASM -> ForgeLang bridge ==");
     if std::path::Path::new("examples/bridge.wat").exists() {
         let bapp = ForgeApp::new();
         match bapp.optimize("fib") {
@@ -634,7 +634,7 @@ fn run_demo() {
         println!("bridge: examples/bridge.wat not found, skipping");
     }
     println!();
-    println!("== 7. Safe code runner (v0.5): caps, multi-guest, cases ==");
+    println!("== 7. Safe code runner: caps, multi-guest, cases ==");
     if std::path::Path::new("examples/fib_cases.json").exists()
         && std::path::Path::new("examples/case_fib.wat").exists()
     {
@@ -726,7 +726,10 @@ fn demo_agent_loop() {
             r["engine"].as_str().unwrap_or(""),
             out["optimization"]["status"].as_str().unwrap_or("")
         );
-        if let Some(p) = out["optimization"].get("proof").filter(|_| i == 1) {
+        if let Some(p) = out["optimization"]
+            .get("proof")
+            .filter(|p| i == 1 && eval::proof_ran(p))
+        {
             println!(
                 "   proof: {} inputs agreed (plus {} where both engines failed the same way), {} mismatches",
                 p["passed_inputs"], p["both_failed"], p["mismatches"]
