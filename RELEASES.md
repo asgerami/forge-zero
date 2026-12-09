@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh
 ```
 
 That detects Linux/macOS + x86_64/arm64, downloads the matching asset
-for the latest release (falling back to v0.2.0 if the Releases API is
+for the latest release (falling back to v0.4.0 if the Releases API is
 unreachable), and installs to `$HOME/.local/bin` (no sudo). Windows:
 download `forge-windows-x86_64.zip` from the Releases page and put
 `forge.exe` on your PATH.

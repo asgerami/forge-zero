@@ -9,14 +9,14 @@
 #   FORGE_INSTALL_DIR="$HOME/bin" sh install.sh
 #
 # Detects Linux/macOS + x86_64/arm64, downloads the matching release
-# asset from GitHub Releases (latest tag, falling back to v0.2.0 if the
+# asset from GitHub Releases (latest tag, falling back to v0.4.0 if the
 # API is unreachable), and installs `forge` to $HOME/.local/bin.
 # No sudo, no writes outside the install dir and a temp dir.
 # POSIX sh only — no bashisms. Tested with `sh -n install.sh`.
 set -eu
 
 REPO="asgerami/forge-zero"
-FALLBACK_TAG="v0.2.0"
+FALLBACK_TAG="v0.4.0"
 INSTALL_DIR="${FORGE_INSTALL_DIR:-$HOME/.local/bin}"
 FROM_FILE="${FORGE_INSTALL_FROM_FILE:-}"
 TAG=""
