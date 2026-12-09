@@ -198,8 +198,13 @@ fn watch_once_optimizes() {
         String::from_utf8_lossy(&out.stderr)
     );
     let s = String::from_utf8_lossy(&out.stdout);
-    assert!(s.contains("fib"), "output: {s}");
+    // The hottest function varies run to run (in debug builds
+    // is_prime_from can beat fib on total profile time), so do
+    // not assert a specific function name here — that made this
+    // test flaky. Assert that *some* function was optimized.
     assert!(s.contains("optimized=true"), "output: {s}");
+    assert!(s.contains("swapped=true"), "output: {s}");
+    assert!(s.contains("watch --once done"), "output: {s}");
 }
 
 #[test]
@@ -258,6 +263,208 @@ fn optimize_float_sum_via_cli() {
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(s.contains("swapped: true"), "output: {s}");
     assert!(s.contains("500500.0"), "output: {s}");
+}
+
+#[test]
+fn fs_scoped_read_write_via_cli() {
+    let bin = forge_bin();
+    assert!(bin.exists(), "forge binary missing at {}", bin.display());
+    let dir = std::env::temp_dir().join("forge-zero-integration-fs");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("guest-data")).unwrap();
+    let caps = dir.join("caps.json");
+    std::fs::write(
+        &caps,
+        format!(
+            "{{\"fs\": {{\"allowed_dir\": {:?}, \"read\": true, \"write\": true}}}}",
+            dir.join("guest-data").to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(&bin)
+        .args(["run", "examples/fs.wat", "--caps", caps.to_str().unwrap()])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("FORGE_KV_PATH", dir.join("kv.json"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "fs guest failed: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("hello from guest"), "output: {s}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("guest-data").join("out.txt")).unwrap(),
+        "hello from guest"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fs_escape_outside_allowed_dir_fails() {
+    let bin = forge_bin();
+    assert!(bin.exists(), "forge binary missing at {}", bin.display());
+    // A guest that writes ../escape.txt: the host must return -1,
+    // and the file must not appear outside the allowed dir.
+    let wat = r#"
+    (module
+      (import "host" "fs_write" (func $w (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "../escape.txt")
+      (data (i32.const 32) "x")
+      (func (export "main") (result i32)
+        (call $w (i32.const 0) (i32.const 13) (i32.const 32) (i32.const 1))))
+    "#;
+    let dir = std::env::temp_dir().join("forge-zero-integration-fs-escape");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("guest-data")).unwrap();
+    let guest = dir.join("escape.wat");
+    std::fs::write(&guest, wat).unwrap();
+    let caps = dir.join("caps.json");
+    std::fs::write(
+        &caps,
+        format!(
+            "{{\"fs\": {{\"allowed_dir\": {:?}, \"read\": true, \"write\": true}}}}",
+            dir.join("guest-data").to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(&bin)
+        .args([
+            "run",
+            guest.to_str().unwrap(),
+            "--caps",
+            caps.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("result: -1"),
+        "output: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!dir.join("escape.txt").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_guest_kv_isolation_via_cli() {
+    let bin = forge_bin();
+    assert!(bin.exists(), "forge binary missing at {}", bin.display());
+    // Two guests that both write kv key 3, with different values.
+    let dir = std::env::temp_dir().join("forge-zero-integration-multi");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, v) in [("a.wat", 99), ("b.wat", 7)] {
+        let wat = format!(
+            r#"(module
+              (import "host" "kv_put" (func $put (param i32 i32)))
+              (import "host" "kv_get" (func $get (param i32) (result i32)))
+              (func (export "main") (result i32)
+                (call $put (i32.const 3) (i32.const {v}))
+                (call $get (i32.const 3))))"#
+        );
+        std::fs::write(dir.join(name), wat).unwrap();
+    }
+    let out = Command::new(&bin)
+        .args([
+            "run-multi",
+            dir.join("a.wat").to_str().unwrap(),
+            dir.join("b.wat").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "run-multi failed: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("guest 0") && s.contains("result=99"),
+        "output: {s}"
+    );
+    assert!(
+        s.contains("guest 1") && s.contains("result=7"),
+        "output: {s}"
+    );
+    assert!(s.contains("2 guests, 0 failed"), "output: {s}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cases_pass_and_fail_via_cli() {
+    let bin = forge_bin();
+    assert!(bin.exists(), "forge binary missing at {}", bin.display());
+    // Bridge cases: all pass.
+    let out = Command::new(&bin)
+        .args([
+            "run",
+            "examples/case_runner.wat",
+            "--cases",
+            "examples/bridge_cases.json",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "bridge cases failed: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("4 passed, 0 failed"), "output: {s}");
+    // A deliberately wrong expectation: must fail (exit 1).
+    let dir = std::env::temp_dir().join("forge-zero-integration-cases");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad.json");
+    std::fs::write(&bad, r#"{"cases": [{"args": [10], "expect": 56}]}"#).unwrap();
+    let out = Command::new(&bin)
+        .args([
+            "run",
+            "examples/case_fib.wat",
+            "--cases",
+            bad.to_str().unwrap(),
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "wrong expectation should fail");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("FAIL"),
+        "output: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rust_guest_wasm_runs_via_cli() {
+    let bin = forge_bin();
+    assert!(bin.exists(), "forge binary missing at {}", bin.display());
+    let guest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("rust-guest")
+        .join("guest.wasm");
+    if !guest.exists() {
+        eprintln!("rust guest wasm not built, skipping (build it with: cd examples/rust-guest && cargo build --release --target wasm32-unknown-unknown)");
+        return;
+    }
+    let out = Command::new(&bin)
+        .args(["run", guest.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "rust guest failed: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("result: 99"), "output: {s}");
+    assert!(s.contains("logs: [42]"), "output: {s}");
 }
 
 #[test]

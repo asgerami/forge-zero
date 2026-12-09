@@ -5,7 +5,7 @@ make a hot function faster without changing what it computes.
 
 ## What it is
 
-Forge Zero is a single local binary (`forge`, v0.4.0). It has three
+Forge Zero is a single local binary (`forge`, v0.5.0). It has three
 halves:
 
 1. A WASM microkernel sandbox (wasmi, pure Rust). Guests run with
@@ -14,6 +14,11 @@ halves:
    `host.kv_put` (numeric KV), plus string I/O (`host.log_str`,
    `host.kv_put_str`, `host.kv_get_str`), a `main_str` string return,
    and the ForgeLang bridge `host.forge_call` (see below).
+   v0.5 adds capability manifests (`--caps caps.json`): scoped fs
+   (`host.fs_read` / `host.fs_write`, one allowed dir only),
+   env (`host.env_get`, listed names only), and plain-HTTP fetch
+   (`host.http_fetch`, listed hostnames only, no TLS yet). Without
+   a manifest, no fs, no network, no env.
 2. A self-optimizer for ForgeLang, a tiny typed expression language
    (Int/Float/Str/Arr, up to 4 args, typed annotations).
    It profiles functions, transpiles hot ones to Rust, compiles them
@@ -31,7 +36,7 @@ No Rust needed for install or for most commands:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh | sh
-forge --version   # forge 0.4.0
+forge --version   # forge 0.5.0
 ```
 
 Installs to `$HOME/.local/bin` (no sudo). Windows: download
@@ -49,6 +54,13 @@ Build from source instead: `cargo build --release -j1`, then
 - Run a string guest: `forge run examples/hello_str.wat`
 - Run a guest that calls ForgeLang functions: `forge run examples/bridge.wat`
   (calls `fib(10)`, `sum(100)`, `gcd(1071, 462)` via `host.forge_call`)
+- Run a guest with capabilities: `forge run examples/fs.wat --caps examples/caps.json`
+  (fs allowed dir is `./examples/guest-data` in that file)
+- Run a Rust guest compiled to WASM: `forge run examples/rust-guest/guest.wasm`
+  (build it with `cd examples/rust-guest && cargo build --release --target wasm32-unknown-unknown`; entry point is `run`, not `main`)
+- Run several guests, each isolated: `forge run-multi examples/hello.wat examples/bridge.wat`
+- Run a guest against test cases: `forge run examples/case_fib.wat --cases examples/fib_cases.json`
+  (bridge version: `forge run examples/case_runner.wat --cases examples/bridge_cases.json`)
 - Find the hot function: `forge profile`
 - Make it fast, with proof: `forge optimize --fn fib`
 - Float / string / array functions, with proof: `forge optimize --fn float_sum`, `--fn str_len`, `--fn arr_total`, `--fn float_mean` (4 args), `--fn arr_mean`
@@ -87,6 +99,35 @@ i64). Unknown function, wrong arg count, or a string/array result
 returns `i64::MIN` and logs the error on the host. See
 `examples/bridge.wat` and the README section.
 
+## Capabilities (v0.5)
+
+A run may be given a manifest: `forge run guest.wat --caps caps.json`.
+
+```json
+{"fs": {"allowed_dir": "./examples/guest-data", "read": true, "write": true},
+ "network": {"allowed_hosts": ["example.com"]},
+ "env": {"allowed": ["FORGE_MODE"]}}
+```
+
+Every section is optional; anything not listed is denied. Host
+functions: `host.fs_read(path_ptr, path_len, out_ptr, out_cap) ->
+i32` (bytes written, -1 denied/missing, -2 buffer too small),
+`host.fs_write(path_ptr, path_len, data_ptr, data_len) -> i32`
+(bytes written, -1 denied/error), `host.env_get` (same codes as
+`kv_get_str`), `host.http_fetch(url_ptr, url_len, out_ptr, out_cap)
+-> i32` (body bytes, -1 host not allowed, -2 not plain `http://`,
+-3 connect/read error, -4 body too big). Paths are relative and
+must stay inside the allowed dir — `..` escapes and absolute
+paths return -1. See `examples/fs.wat` and `examples/caps.json`.
+
+Test cases: `forge run guest.wat --cases cases.json`, with
+`{"function": "fib", "cases": [{"args": [10], "expect": 55}]}`.
+Case args are seeded into the guest KV (arg i at key i, count at
+key 100, function name in string KV under `"__function__"`).
+See `examples/case_fib.wat` and `examples/case_runner.wat`.
+Multi-guest: `forge run-multi a.wat b.wat` — each guest gets its
+own KV namespace, fuel, and memory.
+
 ## Safety rules (do not skip these)
 
 - NEVER run untrusted WASM outside the sandbox. `forge run` is the
@@ -96,8 +137,10 @@ returns `i64::MIN` and logs the error on the host. See
   swap on any mismatch. If it reports `swapped: false`, keep the
   interpreter version and investigate the mismatch examples.
 - NEVER widen the host allow-list for a guest. No filesystem, no
-  network, no env. If a guest needs a new host call, that is a design
-  change, not a quick edit.
+  network, no env except through a `--caps` manifest, and only
+  the one allowed dir / listed hosts / listed env names in it.
+  If a guest needs a new host call, that is a design change,
+  not a quick edit.
 - Treat optimized code as untrusted until the proof passes, even
   though Forge generated it. The proof is the trust boundary.
 - Persistent KV is host-side only. A guest can only touch it through
@@ -130,10 +173,12 @@ transpilation and proof tractable.
 
 ## MCP tools
 
-`forge_run`, `forge_profile`, `forge_optimize`, `forge_bench`,
-`forge_list_functions`, `forge_kv_get`, `forge_kv_set`,
-`forge_kv_list`, `forge_kv_get_num`, `forge_kv_set_num` (10 tools).
+`forge_run`, `forge_run_multi`, `forge_run_cases`, `forge_profile`,
+`forge_optimize`, `forge_bench`, `forge_list_functions`,
+`forge_kv_get`, `forge_kv_set`, `forge_kv_list`,
+`forge_kv_get_num`, `forge_kv_set_num` (12 tools).
 All take JSON args and return real data from the sandbox / profiler
 / optimizer / KV store, not canned strings. `forge_run` wires the
-ForgeLang bridge in, same as `forge run`.
+ForgeLang bridge in, same as `forge run`, and takes an optional
+`caps` object (same shape as a caps file).
 

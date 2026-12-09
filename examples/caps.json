@@ -1,0 +1,1 @@
+{"env":{"allowed":["FORGE_MODE"]},"fs":{"allowed_dir":"./examples/guest-data","read":true,"write":true},"network":{"allowed_hosts":["example.com"]}}

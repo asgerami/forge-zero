@@ -54,11 +54,14 @@
 //! also return `i64::MIN` for the call.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::time::Instant;
 
 use wasmi::{Caller, Config, Engine, Extern, Linker, Module, Store, StoreLimitsBuilder};
 
+use crate::caps::{resolve_fs_path, Caps};
 use crate::kv::KvStore;
 use crate::lang::Value;
 
@@ -85,6 +88,10 @@ pub struct HostState {
     pub logs_str: Vec<String>,
     pub limits: wasmi::StoreLimits,
     pub bridge: Option<BridgeFn>,
+    /// Capability manifest for this run (default: everything denied).
+    pub caps: Caps,
+    /// Canonical allowed fs directory, resolved at run start.
+    pub allowed_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,20 +109,35 @@ pub struct RunOutcome {
     pub export: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SandboxOptions {
     pub fuel: u64,
     pub memory_mb: usize,
     pub persistent_kv: bool,
+    /// Capability manifest (v0.5). None = deny fs, network, env.
+    pub caps: Option<Caps>,
+    /// KV pairs seeded into the guest before it runs (used by
+    /// `--cases`: case args are seeded at keys 0..n, argc at 100).
+    pub seed_kv: HashMap<i32, i32>,
+    pub seed_str_kv: HashMap<String, String>,
 }
 
-impl Default for SandboxOptions {
-    fn default() -> Self {
+impl SandboxOptions {
+    pub fn new() -> Self {
         Self {
             fuel: 1_000_000,
             memory_mb: 16,
             persistent_kv: false,
+            caps: None,
+            seed_kv: HashMap::new(),
+            seed_str_kv: HashMap::new(),
         }
+    }
+}
+
+impl Default for SandboxOptions {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -169,6 +191,21 @@ fn read_mem_i64s(caller: &Caller<'_, HostState>, ptr: i32, count: i32) -> Result
         .map_err(|e| format!("memory read out of bounds: {e}"))?;
     let (chunks, _) = buf.as_chunks::<8>();
     Ok(chunks.iter().map(|c| i64::from_le_bytes(*c)).collect())
+}
+
+/// Read raw bytes from guest linear memory, bounds-checked.
+fn read_mem_bytes(caller: &Caller<'_, HostState>, ptr: i32, len: i32) -> Result<Vec<u8>, String> {
+    if ptr < 0 || len < 0 || len as usize > MAX_STR_LEN {
+        return Err(format!("bytes out of bounds: ptr={ptr} len={len}"));
+    }
+    let mem = caller
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .ok_or_else(|| "guest has no exported memory".to_string())?;
+    let mut buf = vec![0u8; len as usize];
+    mem.read(caller, ptr as usize, &mut buf)
+        .map_err(|e| format!("memory read out of bounds: {e}"))?;
+    Ok(buf)
 }
 
 /// Write bytes into guest linear memory, bounds-checked.
@@ -320,6 +357,197 @@ fn link_host_funcs(linker: &mut Linker<HostState>) -> Result<(), String> {
             },
         )
         .map_err(|e| format!("link host.kv_get_str: {e}"))?;
+    // -- v0.5 capability host functions ---------------------------------
+    // fs_read(path_ptr, path_len, out_ptr, out_cap) -> i32: bytes
+    // written, -1 denied/missing, -2 output buffer too small.
+    linker
+        .func_wrap(
+            "host",
+            "fs_read",
+            |mut caller: Caller<'_, HostState>,
+             pptr: i32,
+             plen: i32,
+             out_ptr: i32,
+             out_cap: i32|
+             -> i32 {
+                let path = match read_mem_str(&caller, pptr, plen) {
+                    Ok(p) => p,
+                    Err(_) => return -1,
+                };
+                let base = match caller.data().allowed_dir.clone() {
+                    Some(b) if caller.data().caps.fs_read_allowed() => b,
+                    _ => return -1,
+                };
+                let full = match resolve_fs_path(&base, &path) {
+                    Ok(p) => p,
+                    Err(_) => return -1,
+                };
+                let data = match std::fs::read(&full) {
+                    Ok(d) => d,
+                    Err(_) => return -1,
+                };
+                if data.len() as i32 > out_cap {
+                    return -2;
+                }
+                match write_mem(&mut caller, out_ptr, &data) {
+                    Ok(()) => data.len() as i32,
+                    Err(_) => -1,
+                }
+            },
+        )
+        .map_err(|e| format!("link host.fs_read: {e}"))?;
+    // fs_write(path_ptr, path_len, data_ptr, data_len) -> i32: bytes
+    // written, -1 denied/error.
+    linker
+        .func_wrap(
+            "host",
+            "fs_write",
+            |caller: Caller<'_, HostState>, pptr: i32, plen: i32, dptr: i32, dlen: i32| -> i32 {
+                let path = match read_mem_str(&caller, pptr, plen) {
+                    Ok(p) => p,
+                    Err(_) => return -1,
+                };
+                let data = match read_mem_bytes(&caller, dptr, dlen) {
+                    Ok(d) => d,
+                    Err(_) => return -1,
+                };
+                let base = match caller.data().allowed_dir.clone() {
+                    Some(b) if caller.data().caps.fs_write_allowed() => b,
+                    _ => return -1,
+                };
+                let full = match resolve_fs_path(&base, &path) {
+                    Ok(p) => p,
+                    Err(_) => return -1,
+                };
+                if let Some(parent) = full.parent() {
+                    if std::fs::create_dir_all(parent).is_err() {
+                        return -1;
+                    }
+                }
+                match std::fs::write(&full, &data) {
+                    Ok(()) => data.len() as i32,
+                    Err(_) => -1,
+                }
+            },
+        )
+        .map_err(|e| format!("link host.fs_write: {e}"))?;
+    // env_get(name_ptr, name_len, out_ptr, out_cap) -> i32: bytes
+    // written, -1 not allowed/missing, -2 buffer too small.
+    linker
+        .func_wrap(
+            "host",
+            "env_get",
+            |mut caller: Caller<'_, HostState>,
+             nptr: i32,
+             nlen: i32,
+             out_ptr: i32,
+             out_cap: i32|
+             -> i32 {
+                let name = match read_mem_str(&caller, nptr, nlen) {
+                    Ok(n) => n,
+                    Err(_) => return -1,
+                };
+                if !caller.data().caps.env_allowed(&name) {
+                    return -1;
+                }
+                let value = match std::env::var(&name) {
+                    Ok(v) => v,
+                    Err(_) => return -1,
+                };
+                if value.len() as i32 > out_cap {
+                    return -2;
+                }
+                match write_mem(&mut caller, out_ptr, value.as_bytes()) {
+                    Ok(()) => value.len() as i32,
+                    Err(_) => -1,
+                }
+            },
+        )
+        .map_err(|e| format!("link host.env_get: {e}"))?;
+    // http_fetch(url_ptr, url_len, out_ptr, out_cap) -> i32: bytes
+    // of the response body written, -1 host not in allow-list,
+    // -2 unsupported scheme (only plain http:// in v0.5, no TLS),
+    // -3 connect/read error, -4 body larger than out_cap.
+    linker
+        .func_wrap(
+            "host",
+            "http_fetch",
+            |mut caller: Caller<'_, HostState>,
+             uptr: i32,
+             ulen: i32,
+             out_ptr: i32,
+             out_cap: i32|
+             -> i32 {
+                let url = match read_mem_str(&caller, uptr, ulen) {
+                    Ok(u) => u,
+                    Err(_) => return -3,
+                };
+                let rest = match url.strip_prefix("http://") {
+                    Some(r) => r,
+                    None => return -2,
+                };
+                let (hostport, path) = match rest.find('/') {
+                    Some(i) => (&rest[..i], &rest[i..]),
+                    None => (rest, "/"),
+                };
+                let (host, port) = match hostport.rfind(':') {
+                    Some(i) => (
+                        hostport[..i].to_string(),
+                        hostport[i + 1..].parse::<u16>().unwrap_or(80),
+                    ),
+                    None => (hostport.to_string(), 80u16),
+                };
+                if !caller.data().caps.host_allowed(&host) {
+                    return -1;
+                }
+                let addr = match format!("{host}:{port}").to_socket_addrs() {
+                    Ok(mut it) => match it.next() {
+                        Some(a) => a,
+                        None => return -3,
+                    },
+                    Err(_) => return -3,
+                };
+                let mut stream = match std::net::TcpStream::connect_timeout(
+                    &addr,
+                    std::time::Duration::from_secs(5),
+                ) {
+                    Ok(s) => s,
+                    Err(_) => return -3,
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let req =
+                    format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+                if stream.write_all(req.as_bytes()).is_err() {
+                    return -3;
+                }
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            if raw.len() > MAX_STR_LEN {
+                                return -3;
+                            }
+                        }
+                        Err(_) => return -3,
+                    }
+                }
+                let body = match raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    Some(i) => &raw[i + 4..],
+                    None => &raw[..],
+                };
+                if body.len() as i32 > out_cap {
+                    return -4;
+                }
+                match write_mem(&mut caller, out_ptr, body) {
+                    Ok(()) => body.len() as i32,
+                    Err(_) => -3,
+                }
+            },
+        )
+        .map_err(|e| format!("link host.http_fetch: {e}"))?;
     Ok(())
 }
 
@@ -361,6 +589,18 @@ pub fn run_wasm_bytes_with_bridge(
         persistent = Some(store);
     }
 
+    // Capability manifest: resolve the allowed dir up front so
+    // a missing dir fails loudly instead of denying every access.
+    let caps = opts.caps.clone().unwrap_or_default();
+    let allowed_dir = caps.allowed_dir_canonical()?;
+    // Case seeds win over the persistent store.
+    for (k, v) in &opts.seed_kv {
+        seed_num.insert(*k, *v);
+    }
+    for (k, v) in &opts.seed_str_kv {
+        seed.insert(k.clone(), v.clone());
+    }
+
     let limits = StoreLimitsBuilder::new()
         .memory_size(opts.memory_mb * 1024 * 1024)
         .build();
@@ -371,6 +611,8 @@ pub fn run_wasm_bytes_with_bridge(
         logs_str: Vec::new(),
         limits,
         bridge,
+        caps,
+        allowed_dir,
     };
     let mut store = Store::new(&engine, state);
     store.limiter(|s: &mut HostState| &mut s.limits as &mut dyn wasmi::ResourceLimiter);
@@ -459,6 +701,7 @@ pub fn run_wasm_bytes(wasm: &[u8], fuel: u64, memory_mb: usize) -> Result<RunOut
             fuel,
             memory_mb,
             persistent_kv: false,
+            ..Default::default()
         },
     )
 }
@@ -479,6 +722,7 @@ pub fn run_wasm_file(path: &str, fuel: u64, memory_mb: usize) -> Result<RunOutco
             fuel,
             memory_mb,
             persistent_kv: false,
+            ..Default::default()
         },
     )
 }
@@ -496,6 +740,25 @@ pub fn run_wasm_file_with_bridge(
 ) -> Result<RunOutcome, String> {
     let bytes = load_wasm_bytes(path)?;
     run_wasm_bytes_with_bridge(&bytes, opts, bridge)
+}
+
+/// Run several guests in one process, each in a fresh sandbox
+/// (own KV namespace, fuel, memory, bridge). Used by
+/// `forge run-multi`. A failing guest does not stop the others;
+/// its error is returned in place of an outcome.
+pub fn run_multiple_bytes(
+    guests: &[Vec<u8>],
+    opts: &SandboxOptions,
+    bridges: &[Option<BridgeFn>],
+) -> Vec<Result<RunOutcome, String>> {
+    guests
+        .iter()
+        .enumerate()
+        .map(|(i, wasm)| {
+            let bridge = bridges.get(i).cloned().flatten();
+            run_wasm_bytes_with_bridge(wasm, opts.clone(), bridge)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -712,8 +975,9 @@ mod tests {
             fuel: 1_000_000,
             memory_mb: 16,
             persistent_kv: true,
+            ..Default::default()
         };
-        let out = run_wasm_bytes_with_bridge(&wasm, opts, None).unwrap();
+        let out = run_wasm_bytes_with_bridge(&wasm, opts.clone(), None).unwrap();
         assert_eq!(out.result, 99);
         // A second run, like a second process, seeds from disk:
         // this guest only reads, it never writes.
@@ -747,5 +1011,199 @@ mod tests {
         let wasm = wat::parse_str(wat).unwrap();
         let out = run_wasm_bytes(&wasm, 1_000_000, 16).unwrap();
         assert_eq!(out.result, -2);
+    }
+
+    fn caps_with_dir(dir: &std::path::Path) -> Caps {
+        Caps::load_json(&format!(
+            r#"{{"fs": {{"allowed_dir": {:?}, "read": true, "write": true}},
+                "network": {{"allowed_hosts": ["127.0.0.1", "example.com"]}},
+                "env": {{"allowed": ["FORGE_MODE"]}}}}"#,
+            dir.to_string_lossy()
+        ))
+        .unwrap()
+    }
+
+    fn opts_with_caps(caps: Caps) -> SandboxOptions {
+        SandboxOptions {
+            caps: Some(caps),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fs_write_then_read_inside_allowed_dir() {
+        let dir = std::env::temp_dir().join("forge-zero-fs-ok");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wat = r#"
+        (module
+          (import "host" "fs_write" (func $w (param i32 i32 i32 i32) (result i32)))
+          (import "host" "fs_read" (func $r (param i32 i32 i32 i32) (result i32)))
+          (import "host" "log" (func $log (param i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "out.txt")
+          (data (i32.const 16) "hello")
+          (func (export "main") (result i32)
+            (call $log (call $w (i32.const 0) (i32.const 7) (i32.const 16) (i32.const 5)))
+            (call $r (i32.const 0) (i32.const 7) (i32.const 64) (i32.const 32))))
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let out =
+            run_wasm_bytes_with_bridge(&wasm, opts_with_caps(caps_with_dir(&dir)), None).unwrap();
+        assert_eq!(out.logs, vec![5]);
+        assert_eq!(out.result, 5);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("out.txt")).unwrap(),
+            "hello"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fs_escape_outside_allowed_dir_fails() {
+        let dir = std::env::temp_dir().join("forge-zero-fs-escape");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wat = r#"
+        (module
+          (import "host" "fs_write" (func $w (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "../escape.txt")
+          (data (i32.const 32) "x")
+          (func (export "main") (result i32)
+            (call $w (i32.const 0) (i32.const 13) (i32.const 32) (i32.const 1))))
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let out =
+            run_wasm_bytes_with_bridge(&wasm, opts_with_caps(caps_with_dir(&dir)), None).unwrap();
+        assert_eq!(out.result, -1);
+        assert!(!std::env::temp_dir().join("escape.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fs_denied_without_caps() {
+        let wat = r#"
+        (module
+          (import "host" "fs_read" (func $r (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "out.txt")
+          (func (export "main") (result i32)
+            (call $r (i32.const 0) (i32.const 7) (i32.const 64) (i32.const 32))))
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let out = run_wasm_bytes(&wasm, 1_000_000, 16).unwrap();
+        assert_eq!(out.result, -1);
+    }
+
+    #[test]
+    fn env_get_allowed_and_denied() {
+        std::env::set_var("FORGE_MODE", "test123");
+        let dir = std::env::temp_dir().join("forge-zero-env-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let wat = r#"
+        (module
+          (import "host" "env_get" (func $e (param i32 i32 i32 i32) (result i32)))
+          (import "host" "log" (func $log (param i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "FORGE_MODE")
+          (data (i32.const 32) "HOME")
+          (func (export "main") (result i32)
+            (call $log (call $e (i32.const 0) (i32.const 10) (i32.const 64) (i32.const 32)))
+            (call $e (i32.const 32) (i32.const 4) (i32.const 64) (i32.const 32))))
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let out =
+            run_wasm_bytes_with_bridge(&wasm, opts_with_caps(caps_with_dir(&dir)), None).unwrap();
+        assert_eq!(out.logs, vec![7]);
+        assert_eq!(out.result, -1);
+        std::env::remove_var("FORGE_MODE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_fetch_denied_host_returns_minus_one() {
+        let dir = std::env::temp_dir().join("forge-zero-http-deny");
+        let _ = std::fs::create_dir_all(&dir);
+        let wat = r#"
+        (module
+          (import "host" "http_fetch" (func $f (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "http://evil.com/")
+          (func (export "main") (result i32)
+            (call $f (i32.const 0) (i32.const 17) (i32.const 64) (i32.const 64))))
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let out =
+            run_wasm_bytes_with_bridge(&wasm, opts_with_caps(caps_with_dir(&dir)), None).unwrap();
+        assert_eq!(out.result, -1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_fetch_allowed_local_server() {
+        use std::io::Read as _;
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        });
+        let url = format!("http://127.0.0.1:{port}/");
+        let wat = format!(
+            r#"
+        (module
+          (import "host" "http_fetch" (func $f (param i32 i32 i32 i32) (result i32)))
+          (import "host" "log_str" (func $ls (param i32 i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "{url}")
+          (func (export "main") (result i32)
+            (local $n i32)
+            (local.set $n (call $f (i32.const 0) (i32.const {len}) (i32.const 128) (i32.const 64)))
+            (call $ls (i32.const 128) (local.get $n))
+            (local.get $n)))
+        "#,
+            len = url.len()
+        );
+        let dir = std::env::temp_dir().join("forge-zero-http-ok");
+        let _ = std::fs::create_dir_all(&dir);
+        let wasm = wat::parse_str(&wat).unwrap();
+        let out =
+            run_wasm_bytes_with_bridge(&wasm, opts_with_caps(caps_with_dir(&dir)), None).unwrap();
+        assert_eq!(out.result, 5);
+        assert_eq!(out.logs_str, vec!["hello".to_string()]);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_guest_kv_isolation() {
+        let guest = |v: i32| {
+            format!(
+                r#"
+            (module
+              (import "host" "kv_put" (func $put (param i32 i32)))
+              (import "host" "kv_get" (func $get (param i32) (result i32)))
+              (func (export "main") (result i32)
+                (call $put (i32.const 3) (i32.const {v}))
+                (call $get (i32.const 3))))
+            "#
+            )
+        };
+        let wasms: Vec<Vec<u8>> = [99, 7]
+            .iter()
+            .map(|v| wat::parse_str(guest(*v)).unwrap())
+            .collect();
+        let outs = run_multiple_bytes(&wasms, &SandboxOptions::default(), &[]);
+        assert_eq!(outs.len(), 2);
+        let o1 = outs[0].as_ref().unwrap();
+        let o2 = outs[1].as_ref().unwrap();
+        assert_eq!(o1.result, 99);
+        assert_eq!(o2.result, 7);
+        assert_eq!(o1.kv.get(&3), Some(&99));
+        assert_eq!(o2.kv.get(&3), Some(&7));
     }
 }

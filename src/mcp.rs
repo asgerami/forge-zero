@@ -1,9 +1,10 @@
 //! MCP server over stdio (JSON-RPC 2.0, MCP-ish).
 //!
 //! Handles `initialize`, `tools/list`, `tools/call`.
-//! Tools: forge_run, forge_profile, forge_optimize, forge_bench,
+//! Tools: forge_run, forge_run_multi, forge_run_cases,
+//! forge_profile, forge_optimize, forge_bench,
 //! forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list,
-//! forge_kv_get_num, forge_kv_set_num (10 tools total).
+//! forge_kv_get_num, forge_kv_set_num (12 tools total).
 //! Every tool returns real data from the sandbox / profiler /
 //! optimizer / KV store, not canned strings.
 //!
@@ -79,7 +80,9 @@ pub fn serve_stdio(app: &mut ForgeApp) {
 
 fn tools_list() -> Vec<Value> {
     vec![
-        json!({"name":"forge_run","description":"Run a WASM guest (.wat/.wasm) in the Forge Zero sandbox and return result, boot time and fuel used.","inputSchema":{"type":"object","properties":{"file":{"type":"string"},"fuel":{"type":"integer"},"memory_mb":{"type":"integer"}}}}),
+        json!({"name":"forge_run","description":"Run a WASM guest (.wat/.wasm) in the Forge Zero sandbox and return result, boot time and fuel used. Optional 'caps' is a capability manifest object (fs/network/env); without it everything is denied.","inputSchema":{"type":"object","properties":{"file":{"type":"string"},"fuel":{"type":"integer"},"memory_mb":{"type":"integer"},"caps":{"type":"object"}}}}),
+        json!({"name":"forge_run_multi","description":"Run several WASM guests in one process, each in its own sandbox with its own KV namespace. Returns one outcome per guest.","inputSchema":{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"}},"fuel":{"type":"integer"},"memory_mb":{"type":"integer"}}}}),
+        json!({"name":"forge_run_cases","description":"Run a WASM guest once per test case (cases: [{args, expect}]) and report pass/fail per case. Case args are seeded into the guest KV.","inputSchema":{"type":"object","properties":{"file":{"type":"string"},"function":{"type":"string"},"cases":{"type":"array","items":{"type":"object"}}}}}),
         json!({"name":"forge_profile","description":"Profile the built-in ForgeLang functions and return per-function call counts and total time, hottest first.","inputSchema":{"type":"object","properties":{}}}),
         json!({"name":"forge_optimize","description":"Prove then hot-swap a ForgeLang function to compiled Rust. Returns proof result, speedup and whether it swapped.","inputSchema":{"type":"object","properties":{"function":{"type":"string"}}}}),
         json!({"name":"forge_bench","description":"Benchmark interpreter vs optimized vs hand-written Rust for fib/sum/is_prime plus float_sum, float_mean, str_len, concat_len, arr_total, arr_mean, arr_sum_n. Returns times and speedup.","inputSchema":{"type":"object","properties":{}}}),
@@ -104,6 +107,13 @@ pub fn call_tool(app: &mut ForgeApp, name: &str, args: &Value) -> Result<Value, 
                 .and_then(|f| f.as_u64())
                 .unwrap_or(1_000_000);
             let mem = args.get("memory_mb").and_then(|f| f.as_u64()).unwrap_or(16) as usize;
+            let caps = match args.get("caps") {
+                Some(c) if !c.is_null() => Some(
+                    serde_json::from_value::<crate::caps::Caps>(c.clone())
+                        .map_err(|e| format!("bad caps: {e}"))?,
+                ),
+                _ => None,
+            };
             // Wire the ForgeLang bridge in, same as `forge run`: a
             // guest importing `host.forge_call` can call ForgeLang
             // functions through this app's registry.
@@ -114,6 +124,8 @@ pub fn call_tool(app: &mut ForgeApp, name: &str, args: &Value) -> Result<Value, 
                     fuel,
                     memory_mb: mem,
                     persistent_kv: false,
+                    caps,
+                    ..Default::default()
                 },
                 Some(bridge),
             )?;
@@ -122,6 +134,80 @@ pub fn call_tool(app: &mut ForgeApp, name: &str, args: &Value) -> Result<Value, 
                 "boot_ms": out.boot_ms, "fuel_used": out.fuel_used, "fuel_limit": out.fuel_limit,
                 "logs": out.logs, "logs_str": out.logs_str, "kv": out.kv, "str_kv": out.str_kv,
             }))
+        }
+        "forge_run_multi" => {
+            let files: Vec<String> = args
+                .get("files")
+                .and_then(|f| f.as_array())
+                .ok_or("forge_run_multi requires 'files' array")?
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect();
+            if files.is_empty() {
+                return Err("forge_run_multi requires at least one file".to_string());
+            }
+            let fuel = args
+                .get("fuel")
+                .and_then(|f| f.as_u64())
+                .unwrap_or(1_000_000);
+            let mem = args.get("memory_mb").and_then(|f| f.as_u64()).unwrap_or(16) as usize;
+            let mut outcomes = Vec::new();
+            for file in &files {
+                let app2 = crate::app::ForgeApp::new();
+                let bridge = app2.bridge_fn();
+                let out = sandbox::run_wasm_file_with_bridge(
+                    file,
+                    sandbox::SandboxOptions {
+                        fuel,
+                        memory_mb: mem,
+                        persistent_kv: false,
+                        ..Default::default()
+                    },
+                    Some(bridge),
+                );
+                match out {
+                    Ok(o) => outcomes.push(json!({"file": file, "result": o.result, "export": o.export, "boot_ms": o.boot_ms, "fuel_used": o.fuel_used, "logs": o.logs, "logs_str": o.logs_str, "kv": o.kv, "str_kv": o.str_kv})),
+                    Err(e) => outcomes.push(json!({"file": file, "error": e})),
+                }
+            }
+            Ok(json!({"guests": outcomes}))
+        }
+        "forge_run_cases" => {
+            let file = args
+                .get("file")
+                .and_then(|f| f.as_str())
+                .ok_or("forge_run_cases requires 'file'")?;
+            let function = args
+                .get("function")
+                .and_then(|f| f.as_str())
+                .map(|s| s.to_string());
+            let cases_json = args.get("cases").cloned().unwrap_or(json!([]));
+            let cases_arr = cases_json.as_array().cloned().unwrap_or_default();
+            let mut cases = Vec::new();
+            for c in &cases_arr {
+                let args_v: Vec<i64> = c
+                    .get("args")
+                    .and_then(|a| a.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
+                    .unwrap_or_default();
+                let expect = c.get("expect").and_then(|e| e.as_i64()).unwrap_or(0);
+                cases.push(crate::cases::Case {
+                    args: args_v,
+                    expect,
+                });
+            }
+            let cf = crate::cases::CasesFile { function, cases };
+            let report = crate::cases::run_cases(file, &cf, &sandbox::SandboxOptions::default());
+            let rows: Vec<Value> = report
+                .results
+                .iter()
+                .map(|r| {
+                    json!({"args": r.args, "expect": r.expect, "actual": r.actual, "passed": r.passed, "fuel_used": r.fuel_used, "logs": r.logs, "error": r.error})
+                })
+                .collect();
+            Ok(
+                json!({"function": report.function, "results": rows, "passed": report.passed, "failed": report.failed, "all_passed": report.all_passed()}),
+            )
         }
         "forge_profile" => {
             let calls = ForgeApp::default_profile_calls();

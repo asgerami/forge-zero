@@ -30,7 +30,16 @@ sh install.sh --from-file ./forge-linux-x86_64.tar.gz
 # or: FORGE_INSTALL_FROM_FILE=./forge-linux-x86_64.tar.gz sh install.sh
 ```
 
-## v0.4.0 (2026-12-09, tag `v0.4.0` — pending, no tags exist yet)
+## v0.5.0 (2026-12-09, tag `v0.5.0` — pending)
+
+- Capability manifest: `forge run guest.wat --caps caps.json` — scoped fs (`host.fs_read` / `host.fs_write`, one allowed dir), env allow-list (`host.env_get`), plain-HTTP fetch for listed hostnames only (`host.http_fetch`, no TLS yet).
+- Compiled WASM from Rust: `examples/rust-guest` builds to `wasm32-unknown-unknown` and runs (result 99, logs [42]).
+- Multi-guest: `forge run-multi a.wat b.wat`, each guest isolated (own KV, fuel, memory).
+- Test cases: `forge run guest.wat --cases cases.json`, pass/fail per case, exit 1 on failure.
+- 66 tests passing (50 unit + 16 integration). Binary 3.6 MB.
+- The `watch_once_optimizes` flake is fixed (see V1_PLAN.md).
+
+## v0.4.0 (2026-12-09, tag `v0.4.0`, released — Latest at the time)
 
 What changed vs v0.3.0 (numbers copied from BENCHMARKS.md, same machine):
 

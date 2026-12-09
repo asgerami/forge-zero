@@ -3,6 +3,8 @@
 //! Single binary, local only, no cloud, no network.
 
 mod app;
+mod caps;
+mod cases;
 mod kv;
 mod lang;
 mod mcp;
@@ -44,6 +46,24 @@ enum Commands {
         /// Use the persistent string KV store (.forge/kv.json) instead of in-memory KV
         #[arg(long)]
         persistent_kv: bool,
+        /// Capability manifest (JSON). Without it: no fs, no network, no env.
+        #[arg(long)]
+        caps: Option<String>,
+        /// Run the guest once per case in a cases file, report pass/fail.
+        /// Cases seed the guest's KV: arg i at key i, arg count at key 100.
+        #[arg(long)]
+        cases: Option<String>,
+    },
+    /// Run several WASM guests in one process, each in its own sandbox
+    RunMulti {
+        files: Vec<String>,
+        #[arg(long, default_value_t = 1_000_000)]
+        fuel: u64,
+        #[arg(long, default_value_t = 16)]
+        memory: usize,
+        /// Capability manifest (JSON), applied to every guest.
+        #[arg(long)]
+        caps: Option<String>,
     },
     /// Persistent string KV store (.forge/kv.json, or $FORGE_KV_PATH)
     Kv {
@@ -555,7 +575,7 @@ fn run_demo() {
     println!();
     println!("== 5. MCP + KV + watch (v0.4) ==");
     println!("Run `forge serve` and send JSON-RPC over stdio.");
-    println!("Tools: forge_run, forge_profile, forge_optimize, forge_bench, forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list, forge_kv_get_num, forge_kv_set_num");
+    println!("Tools: forge_run, forge_run_multi, forge_run_cases, forge_profile, forge_optimize, forge_bench, forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list, forge_kv_get_num, forge_kv_set_num");
     println!("Try: forge kv set hello world && forge kv get hello && forge kv list");
     println!("Try: forge kv set-num 3 99 && forge kv get-num 3");
     println!("Try: forge watch examples/fib.forge --once");
@@ -586,6 +606,31 @@ fn run_demo() {
         println!("bridge: examples/bridge.wat not found, skipping");
     }
     println!();
+    println!("== 7. Safe code runner (v0.5): caps, multi-guest, cases ==");
+    if std::path::Path::new("examples/fib_cases.json").exists()
+        && std::path::Path::new("examples/case_fib.wat").exists()
+    {
+        match cases::load_cases("examples/fib_cases.json") {
+            Ok(cf) => {
+                let report = cases::run_cases(
+                    "examples/case_fib.wat",
+                    &cf,
+                    &sandbox::SandboxOptions::default(),
+                );
+                println!(
+                    "cases: {} passed, {} failed (fib cases via WASM guest)",
+                    report.passed, report.failed
+                );
+            }
+            Err(e) => println!("cases failed to load: {e}"),
+        }
+    } else {
+        println!("cases: examples/fib_cases.json not found, skipping");
+    }
+    println!("Try: forge run examples/fs.wat --caps examples/caps.json");
+    println!("Try: forge run-multi examples/hello.wat examples/bridge.wat");
+    println!("Try: forge run examples/case_runner.wat --cases examples/bridge_cases.json");
+    println!();
     println!(
         "Demo done. Try: forge run examples/bridge.wat | forge bench | forge optimize --fn sum"
     );
@@ -602,16 +647,72 @@ fn main() {
             fuel,
             memory,
             persistent_kv,
+            caps,
+            cases,
         }) => {
             let start = Instant::now();
             let persistent = persistent_kv
                 || std::env::var("FORGE_PERSISTENT_KV")
                     .map(|v| v == "1")
                     .unwrap_or(false);
+            let caps = match &caps {
+                Some(p) => match caps::Caps::load(p) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                None => None,
+            };
+            if let Some(cases_path) = &cases {
+                let cases_file = match cases::load_cases(cases_path) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let opts = sandbox::SandboxOptions {
+                    fuel,
+                    memory_mb: memory,
+                    persistent_kv: persistent,
+                    caps,
+                    ..Default::default()
+                };
+                let report = cases::run_cases(&file, &cases_file, &opts);
+                for r in &report.results {
+                    println!(
+                        "{} args={:?} expect={} actual={:?} fuel={} logs={:?}{}",
+                        if r.passed { "PASS" } else { "FAIL" },
+                        r.args,
+                        r.expect,
+                        r.actual,
+                        r.fuel_used,
+                        r.logs,
+                        r.error
+                            .as_ref()
+                            .map(|e| format!(" error: {e}"))
+                            .unwrap_or_default()
+                    );
+                }
+                println!(
+                    "cases: {} passed, {} failed (wall: {:.2} ms)",
+                    report.passed,
+                    report.failed,
+                    start.elapsed().as_secs_f64() * 1000.0
+                );
+                if !report.all_passed() {
+                    std::process::exit(1);
+                }
+                return;
+            }
             let opts = sandbox::SandboxOptions {
                 fuel,
                 memory_mb: memory,
                 persistent_kv: persistent,
+                caps,
+                ..Default::default()
             };
             // Every `forge run` wires the ForgeLang bridge in, so a
             // guest importing `host.forge_call` can call ForgeLang
@@ -642,6 +743,74 @@ fn main() {
                     eprintln!("error: {e}");
                     std::process::exit(1);
                 }
+            }
+        }
+        Some(Commands::RunMulti {
+            files,
+            fuel,
+            memory,
+            caps,
+        }) => {
+            if files.is_empty() {
+                eprintln!("error: run-multi needs at least one guest file");
+                std::process::exit(1);
+            }
+            let caps = match &caps {
+                Some(p) => match caps::Caps::load(p) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                None => None,
+            };
+            let opts = sandbox::SandboxOptions {
+                fuel,
+                memory_mb: memory,
+                persistent_kv: false,
+                caps,
+                ..Default::default()
+            };
+            // Each guest gets a fresh ForgeApp, so its bridge
+            // calls and KV namespace are its own.
+            let bridges: Vec<Option<sandbox::BridgeFn>> = files
+                .iter()
+                .map(|_| Some(ForgeApp::new().bridge_fn()))
+                .collect();
+            let wasms: Vec<Vec<u8>> = match files
+                .iter()
+                .map(|f| sandbox::load_wasm_bytes(f))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let mut failed = 0usize;
+            for (i, (file, outcome)) in files
+                .iter()
+                .zip(sandbox::run_multiple_bytes(&wasms, &opts, &bridges))
+                .enumerate()
+            {
+                match outcome {
+                    Ok(out) => {
+                        println!(
+                            "guest {i} ({file}): result={} export={} fuel={}/{} logs={:?} kv={:?}",
+                            out.result, out.export, out.fuel_used, out.fuel_limit, out.logs, out.kv
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("guest {i} ({file}) failed: {e}");
+                        failed += 1;
+                    }
+                }
+            }
+            println!("run-multi: {} guests, {} failed", files.len(), failed);
+            if failed > 0 {
+                std::process::exit(1);
             }
         }
         Some(Commands::Kv { command }) => match command {

@@ -4,7 +4,116 @@ Measured on this VM (4 CPUs, ~7.8 GB RAM, Rust 1.100.1,
 `cargo build --release -j1`, binary `target/release/forge`).
 Numbers vary a few percent run to run; the tables below are one full
 `forge demo` run and one separate `forge bench` run the same day.
-Latest version first (v0.4.0); older versions below for comparison.
+Latest version first (v0.5.0); older versions below for comparison.
+
+## v0.5.0 — `forge demo` (final run, 2026-12-09)
+
+Binary 3,644,072 bytes (3.6 MB, up from 3,505,368 in v0.4.0 — the
+caps / cases / HTTP code, plus serde derive). 66 tests: 50 unit +
+16 integration, all passing in 3 consecutive full runs.
+
+```
+Forge Zero 0.5.0 -- self-optimizing WASM sandbox for agents
+Local only. Single binary. No cloud. No network.
+
+== 1. WASM sandbox ==
+guest hello: result=99 export=main boot=0.15 ms fuel_used=124/1000000 logs=[42] kv={3: 99}
+examples/hello.wat: result=99 boot=0.02 ms
+examples/hello_str.wat: str_result=Some("hello from forge") logs_str=["hello from forge"] str_kv={"greeting": "from wasm"} boot=0.12 ms
+-- loop bomb (infinite loop guest, fuel=10_000) --
+killed as designed: out of fuel (guest trapped: all fuel consumed by WebAssembly)
+
+== 2. ForgeLang profiler (tree-walking interpreter) ==
+function            calls          total     avg/call
+fib                 65673      694.55 ms      10.6 us
+sum                     2        6.41 ms      3.21 ms
+float_sum               1       651.7 us     651.7 us
+is_prime                2       307.4 us     153.7 us
+gcd                     4        13.5 us       3.4 us
+arr_sum_n               1        11.3 us      11.3 us
+arr_total               1         1.8 us       1.8 us
+float_mean              1         1.6 us       1.6 us
+str_len                 1         902 ns       902 ns
+Hottest function: fib
+
+== 3. Self-optimizer: proof before hot-swap (fib) ==
+proof: tested=1008 inputs (1000+ deterministic + edge + large), mismatches=0
+swapped: true  before=198.01 ms  after=404.5 us  speedup=489.5x  bench_arg=[25]
+rust source: /home/hatch/workspace/forge-zero/.forge/opt/forge-zero-opt-11816-0/fib.rs
+compiled lib: /home/hatch/workspace/forge-zero/.forge/opt/forge-zero-opt-11816-0/libfib.so
+after hot-swap, fib(25) = 75025 (optimized=true)
+
+== 3b. v0.3: float / string / array optimization ==
+float_sum: proof tested=1008 mismatches=0 swapped=true speedup=376.0x  float_sum(1000) = 500500.0 (optimized=true)
+str_len: proof tested=1006 mismatches=0 swapped=true speedup=4.2x  str_len(hello forge zero) = 16 (optimized=true)
+arr_total: proof tested=1003 mismatches=0 swapped=true speedup=1.9x  arr_total([1, 2, 3, 4, 5, 6, …) = 55 (optimized=true)
+
+== 4. Benchmark: interpreter vs optimized ==
+function   arg                     interpreted    optimized hand-written   speedup   opt/hand
+fib        25                        217.04 ms     405.2 us     395.7 us    535.7x      1.02x
+sum        10000                       7.08 ms       2.8 us       2.7 us   2548.0x      1.02x
+is_prime   7919                        70.9 us       330 ns       348 ns    215.0x      0.95x
+float_sum  1000                       727.0 us       1.8 us       2.1 us    406.2x      0.86x
+float_mean 10, 20, 30, 40               1.5 us       158 ns         6 ns      9.4x     26.33x
+str_len    hello forge zero             607 ns       132 ns         5 ns      4.6x     26.40x
+concat_len hello , forge                788 ns       277 ns        80 ns      2.8x      3.46x
+arr_total  [1, 2, 3, 4, 5, 6, …         685 ns       518 ns        34 ns      1.3x     15.24x
+arr_mean   [1.5, 2.5, 3.5, 4.5]         588 ns       249 ns        25 ns      2.4x      9.96x
+arr_sum_n  10                           9.8 us        90 ns        11 ns    108.6x      8.18x
+hand-written = same algorithm, written by hand in Rust. opt/hand near 1.0 means the generated code is as fast as hand-written Rust.
+
+== 5. MCP + KV + watch (v0.4) ==
+Run `forge serve` and send JSON-RPC over stdio.
+Tools: forge_run, forge_run_multi, forge_run_cases, forge_profile, forge_optimize, forge_bench, forge_list_functions, forge_kv_get, forge_kv_set, forge_kv_list, forge_kv_get_num, forge_kv_set_num
+Try: forge kv set hello world && forge kv get hello && forge kv list
+Try: forge kv set-num 3 99 && forge kv get-num 3
+Try: forge watch examples/fib.forge --once
+
+== 6. WASM -> ForgeLang bridge (v0.4) ==
+bridge: fib optimized, proof tested=1008 mismatches=0 swapped=true
+bridge guest: result=0 logs=[55, 5050, 21] logs_str=[] (fib(10)=55, sum(100)=5050, gcd(1071,462)=21)
+
+== 7. Safe code runner (v0.5): caps, multi-guest, cases ==
+cases: 4 passed, 0 failed (fib cases via WASM guest)
+Try: forge run examples/fs.wat --caps examples/caps.json
+Try: forge run-multi examples/hello.wat examples/bridge.wat
+Try: forge run examples/case_runner.wat --cases examples/bridge_cases.json
+
+Demo done. Try: forge run examples/bridge.wat | forge bench | forge optimize --fn sum
+```
+
+Separate `forge bench` run the same day:
+
+```
+function   arg                     interpreted    optimized hand-written   speedup   opt/hand
+fib        25                        203.85 ms     403.4 us     340.1 us    505.3x      1.19x
+sum        10000                       8.33 ms       2.8 us       2.8 us   3007.8x      1.00x
+is_prime   7919                        65.5 us       344 ns       283 ns    190.5x      1.22x
+float_sum  1000                       754.9 us       1.7 us       1.7 us    436.8x      1.02x
+float_mean 10, 20, 30, 40               1.1 us        76 ns         6 ns     14.5x     12.67x
+str_len    hello forge zero             2.2 us       110 ns         5 ns     20.2x     22.00x
+concat_len hello , forge                836 ns       271 ns        79 ns      3.1x      3.43x
+arr_total  [1, 2, 3, 4, 5, 6, …         617 ns       211 ns        34 ns      2.9x      6.21x
+arr_mean   [1.5, 2.5, 3.5, 4.5]         578 ns       201 ns        24 ns      2.9x      8.38x
+arr_sum_n  10                          10.6 us        91 ns        11 ns    116.9x      8.27x
+hand-written = same algorithm, written by hand in Rust. opt/hand near 1.0 means the generated code is as fast as hand-written Rust.
+```
+
+v0.5 demos, same day, release binary:
+
+- `forge run examples/fs.wat --caps examples/caps.json`:
+  result 16, logs [16], logs_str ["hello from guest"], file
+  `examples/guest-data/out.txt` contains "hello from guest".
+  Without `--caps` the same guest returns -1.
+- `forge run-multi examples/hello.wat examples/bridge.wat`:
+  guest 0 result 99 logs [42] kv {3: 99}; guest 1 logs
+  [55, 5050, 21]; "2 guests, 0 failed".
+- `forge run examples/case_fib.wat --cases examples/fib_cases.json`:
+  4 passed, 0 failed. Bridge cases: 4 passed, 0 failed. A
+  deliberately wrong expectation (fib(10) = 56) fails with
+  exit code 1.
+- `forge run examples/rust-guest/guest.wasm`: result 99,
+  logs [42], kv {3: 99}, export `run`, 494-byte wasm.
 
 ## v0.4.0 — `forge demo` (final run, 2026-12-09)
 

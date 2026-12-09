@@ -1,0 +1,1 @@
+{"cases":[{"args":[0],"expect":0},{"args":[1],"expect":1},{"args":[10],"expect":55},{"args":[25],"expect":75025}]}
