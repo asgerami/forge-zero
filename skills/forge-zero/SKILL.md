@@ -5,7 +5,7 @@ make a hot function faster without changing what it computes.
 
 ## What it is
 
-Forge Zero is a single local binary (`forge`, v0.6.0). It has three
+Forge Zero is a single local binary (`forge`, v0.7.0). It has three
 halves:
 
 1. A WASM microkernel sandbox (wasmi, pure Rust). Guests run with
@@ -40,7 +40,7 @@ No Rust needed for install or for most commands:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh | sh
-forge --version   # forge 0.6.0
+forge --version   # forge 0.7.0
 ```
 
 Installs to `$HOME/.local/bin` (no sudo). Windows: download
@@ -196,15 +196,15 @@ own KV namespace, fuel, and memory.
 fn fib(n: int) -> int = if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
 fn mean(xs: [int]) -> float = if len(xs) == 0 { 0.0 } else { float(sum_arr(xs)) / len(xs) }
 fn isort(xs: [int]) -> [int] = {
-  let i = 1;
-  while i < len(xs) {
+  for i in 1..len(xs) {
     let x = xs[i]; let j = i - 1;
-    while j >= 0 && xs[j] > x { xs[j + 1] = xs[j]; j = j - 1; }
+    while j >= 0 && xs[j] > x { xs[j + 1] = xs[j]; j -= 1; }
     xs[j + 1] = x;
-    i = i + 1;
   }
   xs
 }
+fn vowels(s: str) -> int = { let n = 0; for c in s { if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' { n += 1; } } n }
+fn first_neg(xs: [int]) -> int = { for i in 0..len(xs) { if xs[i] < 0 { return i; } } -1 }
 fn after(s: str, sep: str) -> str = { let i = find(s, sep); if i < 0 { "" } else { substr(s, i + len(sep), len(s)) } }
 ```
 
@@ -213,9 +213,17 @@ fn after(s: str, sep: str) -> str = { let i = find(s, sep); if i < 0 { "" } else
   the interpreter and compiles as `int` (write `-> float` etc. to
   get a compiled float/str/array return). `true`/`false` are 1/0.
 - A block `{ stmt; stmt; expr }` evaluates to its last expression.
-  Statements: `let x = e;`, `x = e;`, `xs[i] = e;`, `while c { ... }`.
-  `if c { a } else { b }` is an expression. No `return`, `for`,
-  `+=`, closures or maps (the compiler says so, with a hint).
+  Statements: `let x = e;`, `x = e;`, `x += e;` (and `-= *= /= %=`,
+  also on `xs[i]`), `xs[i] = e;`, `while c { ... }`, `loop { ... }`,
+  `for i in 0..n { ... }` (`0..=n` includes `n`), `for x in xs { ... }`,
+  `for c in s { ... }` (each byte as an int), `break;`, `continue;`,
+  `return e;`. `if c { a } else { b }` is an expression.
+- A char literal `'a'` is an int, its byte value, so it compares with
+  `code(s, i)` and `for c in s`; `chr(c)` turns one back into a str.
+  Comparing a str with a number (`substr(s, i, 1) == 'a'`) is a type
+  error, not `false`.
+- Not supported: methods (`len(s)`, not `s.len()`), `++`, closures,
+  maps, structs (the compiler says so, with a hint).
 - Operators: `+ - * / % == != < <= > >= && || !`; int/float mix
   promotes to float; `str + str` concatenates; `/` and `%` by zero
   are runtime errors.

@@ -30,11 +30,15 @@ hot and its cases pass, Forge compiles it to native code, proves the compiled ve
 answers on 1000+ inputs, and swaps it in. Use forge_run for WebAssembly guests (inline WAT in `source`).";
 
 const FORGELANG_CHEATSHEET: &str = "ForgeLang: `fn name(a: int, xs: [float], s: str) -> float = expression`. \
-Types: int (64-bit), float, str, [T]. A block `{ let x = 1; while x < 10 { x = x * 2; } x }` evaluates to its last \
-expression (no `return`, no `for`: use while). if c { a } else { b } is an expression. Operators: + - * / % == != < <= > >= && || !; \
-str + str concatenates. Arrays: xs[i], xs[i] = v, len, push(xs, x) (returns a new array; xs = push(xs, x) appends), \
+Types: int (64-bit), float, str, [T]. A block `{ let s = 0; for i in 0..n { s += i; } s }` evaluates to its last \
+expression. if c { a } else { b } is an expression. Statements: let x = e; x = e; x += e (also -= *= /= %=); xs[i] = v; \
+while c { } ; loop { }; for i in 0..n { } (0..=n includes n); for x in xs { }; for c in s { } (bytes as ints); \
+break; continue; return e;. Operators: + - * / % == != < <= > >= && || !; \
+str + str concatenates. Arrays: xs[i], len, push(xs, x) (returns a new array; xs = push(xs, x) appends), \
 sum_arr, mean_arr. Strings (byte-indexed): len(s), code(s, i) (byte value), chr(n), substr(s, start, count), find(s, sub) (-1 if absent). \
-Numbers: abs, min, max, int(x), float(x), str(x). true/false are 1/0. Comments: // or #.";
+A char literal 'a' is an int (its byte value), comparable with code(s, i). \
+Numbers: abs, min, max, int(x), float(x), str(x). true/false are 1/0. Comments: // or #. \
+No methods (len(s), not s.len()), no ++, no maps or structs.";
 
 pub fn serve_stdio(app: &mut ForgeApp) {
     let stdin = std::io::stdin();

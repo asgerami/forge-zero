@@ -681,15 +681,15 @@ fn demo_agent_loop() {
     let attempts = [
         (
             "attempt 1",
-            "fn words(s: str) -> int = {\n  let n = 0; let i = 0; let prev = 32;\n  while i < len(s) {\n    let c = code(s, i);\n    if c != 32 && prev == 32 { n += 1; }\n    prev = c; i = i + 1;\n  }\n  n\n}",
+            "fn words(s: str) -> int = {\n  let n = 0; let prev = ' ';\n  for i in 0..s.len() {\n    let c = code(s, i);\n    if c != ' ' && prev == ' ' { n += 1; }\n    prev = c;\n  }\n  n\n}",
         ),
         (
             "attempt 2",
-            "fn words(s: str) -> int = {\n  let n = 0; let i = 0;\n  while i < len(s) { if code(s, i) == 32 { n = n + 1; } i = i + 1; }\n  n + 1\n}",
+            "fn words(s: str) -> int = {\n  let n = 1;\n  for c in s { if c == ' ' { n += 1; } }\n  n\n}",
         ),
         (
             "attempt 3",
-            "fn words(s: str) -> int = {\n  let n = 0; let i = 0; let prev = 32;\n  while i < len(s) {\n    let c = code(s, i);\n    if c != 32 && prev == 32 { n = n + 1; }\n    prev = c; i = i + 1;\n  }\n  n\n}",
+            "fn words(s: str) -> int = {\n  let n = 0; let prev = ' ';\n  for c in s {\n    if c != ' ' && prev == ' ' { n += 1; }\n    prev = c;\n  }\n  n\n}",
         ),
     ];
     for (label, src) in attempts {
@@ -728,7 +728,7 @@ fn demo_agent_loop() {
         );
         if let Some(p) = out["optimization"]
             .get("proof")
-            .filter(|p| i == 1 && eval::proof_ran(p))
+            .filter(|p| eval::proof_ran(p))
         {
             println!(
                 "   proof: {} inputs agreed (plus {} where both engines failed the same way), {} mismatches",

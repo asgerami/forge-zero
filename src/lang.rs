@@ -112,8 +112,12 @@ pub fn builtin_arity(name: &str) -> Option<usize> {
 }
 
 const KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "while", "if", "else", "true", "false", "return", "for", "loop",
+    "fn", "let", "mut", "while", "if", "else", "true", "false", "return", "for", "loop", "break",
+    "continue",
 ];
+
+/// `x op= e` operators, desugared to `x = x op e`.
+const COMPOUND_OPS: &[&str] = &["+=", "-=", "*=", "/=", "%="];
 
 // ---------------------------------------------------------------- Values / types
 
@@ -360,6 +364,17 @@ pub struct EvalError {
     pub kind: ErrKind,
     pub message: String,
     pub trace: Vec<String>,
+    /// Set for `break`, `continue` and `return`, which travel up the
+    /// interpreter like errors until a loop or the function call
+    /// catches them. Never seen outside the interpreter.
+    flow: Option<Box<Flow>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Flow {
+    Break,
+    Continue,
+    Return(Value),
 }
 
 impl EvalError {
@@ -368,6 +383,15 @@ impl EvalError {
             kind,
             message: message.into(),
             trace: Vec::new(),
+            flow: None,
+        }
+    }
+    fn flow(f: Flow) -> Self {
+        Self {
+            kind: ErrKind::Runtime,
+            message: String::new(),
+            trace: Vec::new(),
+            flow: Some(Box::new(f)),
         }
     }
     pub fn runtime(message: impl Into<String>) -> Self {
@@ -405,7 +429,9 @@ fn hint_for(e: &EvalError) -> Option<String> {
         ErrKind::Timeout => "the call took longer than the time limit; check for loops that never end, or raise timeout_ms",
         ErrKind::SizeLimit => "a string or array grew past the size limit; check loops that keep appending",
         ErrKind::Type if m.contains("has no type annotation") => return None,
-        ErrKind::Type if m.contains("+") && m.contains("str") => "to join text and numbers, convert first: \"n=\" + str(n)",
+        ErrKind::Type if m.starts_with("cannot compare") && m.contains("str") => "characters are ints (byte values), from code(s, i), for c in s and char literals: compare them as c == 'a'; to compare strings use substr(s, i, 1) == \"a\"",
+        ErrKind::Type if m.contains("+") && m.contains("str") => "to join text and numbers, convert first: \"n=\" + str(n); a char literal like 'a' is an int, so append chr('a') or \"a\"",
+        ErrKind::Type if m.starts_with("cannot loop over") => "for x in xs takes an array; to count, use a range: for i in 0..n { ... }",
         ErrKind::Type if m.starts_with("argument") => "annotate parameter types to say what a function takes, e.g. fn f(xs: [int], s: str) -> float",
         ErrKind::Type if m.contains("declared to return") => "return a value of the declared type, or change the -> annotation",
         _ if m.contains("division by zero") || m.contains("modulo by zero") => {
@@ -521,6 +547,16 @@ pub enum Stmt {
     /// `xs[i] = v`: replace one element of an array variable.
     SetIndex(String, Expr, Expr),
     While(Expr, Box<Expr>),
+    /// `for v in lo..hi { body }` (`..=` when the bool is true): the
+    /// bounds are evaluated once; assigning `v` in the body does not
+    /// change the iteration.
+    ForRange(String, Expr, Expr, bool, Box<Expr>),
+    /// `for x in xs { body }`: iterates over a copy of the array, or
+    /// over the bytes of a string (as ints, like `code(s, i)`).
+    ForEach(String, Expr, Box<Expr>),
+    Break,
+    Continue,
+    Return(Expr),
     Expr(Expr),
 }
 
@@ -721,6 +757,47 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// A char literal such as `'a'` or `'\n'`: its byte value, an int
+/// (strings are byte strings, and `code(s, i)` returns ints).
+fn lex_char(cur: &mut Cursor, line: usize, col: usize) -> Result<i64, Diagnostic> {
+    cur.bump(); // opening '
+    let bad = |cur: &Cursor, msg: &str| {
+        cur.diag(
+            line,
+            col,
+            1,
+            msg.into(),
+            Some("a char literal is one ASCII character, like 'a' or '\\n', and is an int (its byte value); strings use double quotes: \"text\""),
+        )
+    };
+    let v = match cur.bump() {
+        None | Some('\n') => return Err(bad(cur, "unterminated char literal")),
+        Some('\'') => return Err(bad(cur, "empty char literal")),
+        Some('\\') => match cur.bump() {
+            Some('n') => b'\n',
+            Some('t') => b'\t',
+            Some('r') => b'\r',
+            Some('0') => 0,
+            Some('\\') => b'\\',
+            Some('\'') => b'\'',
+            Some('"') => b'"',
+            _ => return Err(bad(cur, "unknown escape in char literal")),
+        },
+        Some(ch) if ch.is_ascii() => ch as u8,
+        Some(_) => {
+            return Err(bad(
+                cur,
+                "char literals must be ASCII (strings are indexed by byte)",
+            ))
+        }
+    };
+    if cur.peek() != Some('\'') {
+        return Err(bad(cur, "a char literal holds exactly one character"));
+    }
+    cur.bump();
+    Ok(v as i64)
+}
+
 fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
     let mut cur = Cursor {
         src,
@@ -859,18 +936,28 @@ fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
             push(&mut toks, Tok::Ident(s), cur.offset());
             continue;
         }
+        if c == '\'' {
+            let v = lex_char(&mut cur, line, col)?;
+            push(&mut toks, Tok::Num(v), cur.offset());
+            continue;
+        }
         let next = cur.peek_at(1);
         let two: String = [Some(c), next].iter().flatten().collect();
-        if ["+=", "-=", "*=", "/=", "%="].contains(&two.as_str()) {
-            return Err(cur.diag(
-                line,
-                col,
-                2,
-                format!("compound assignment `{two}` is not supported"),
-                Some(&format!("write it out: x = x {} 1;", &two[..1])),
-            ));
+        if two == ".." {
+            cur.bump();
+            cur.bump();
+            let sym = if cur.peek() == Some('=') {
+                cur.bump();
+                "..="
+            } else {
+                ".."
+            };
+            push(&mut toks, Tok::Sym(sym.into()), cur.offset());
+            continue;
         }
-        if ["==", "!=", "<=", ">=", "&&", "||", "->"].contains(&two.as_str()) {
+        if COMPOUND_OPS.contains(&two.as_str())
+            || ["==", "!=", "<=", ">=", "&&", "||", "->"].contains(&two.as_str())
+        {
             cur.bump();
             cur.bump();
             push(&mut toks, Tok::Sym(two), cur.offset());
@@ -882,9 +969,8 @@ fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
         let hint = match c {
-            '\'' => Some("strings use double quotes: \"text\""),
             '.' => Some(
-                "there are no methods or fields; use builtins such as len(x), or a[i] for indexing",
+                "there are no methods or fields: write len(s), not s.len(); push(xs, x), not xs.push(x); a[i] for indexing",
             ),
             '&' => Some("logical and is `&&`"),
             '|' => Some("logical or is `||`"),
@@ -915,6 +1001,8 @@ struct Parser<'a> {
     sem: Vec<Diagnostic>,
     calls: Vec<CallSite>,
     fn_names: HashSet<String>,
+    /// How many loops enclose the current position (for `break`).
+    loop_depth: usize,
 }
 
 type PResult<T> = Result<T, Diagnostic>;
@@ -927,8 +1015,11 @@ impl<'a> Parser<'a> {
         &self.toks[self.pos]
     }
     fn tok2(&self) -> &Tok {
+        self.tok_at(1)
+    }
+    fn tok_at(&self, k: usize) -> &Tok {
         self.toks
-            .get(self.pos + 1)
+            .get(self.pos + k)
             .map(|t| &t.tok)
             .unwrap_or(&Tok::Eof)
     }
@@ -1142,6 +1233,7 @@ impl<'a> Parser<'a> {
         self.next();
         self.scopes = vec![params.iter().map(|p| p.name.clone()).collect()];
         self.calls = Vec::new();
+        self.loop_depth = 0;
         let body = self.parse_expr()?;
         if self.is_sym(";") {
             self.next();
@@ -1283,17 +1375,13 @@ impl<'a> Parser<'a> {
                     self.next();
                     Ok(Expr::Num(0))
                 }
-                "let" | "while" => Err(self.err_here(
-                    format!("`{s}` can only be used inside a block"),
-                    Some("wrap statements in braces: { let x = 1; while x < 10 { x = x + 1; } x }"),
+                "let" | "while" | "for" | "loop" | "break" | "continue" => Err(self.err_here(
+                    format!("`{s}` is a statement and can only be used inside a block"),
+                    Some("wrap statements in braces: { let s = 0; for i in 0..n { s += i; } s }"),
                 )),
                 "return" => Err(self.err_here(
-                    "there is no `return`".into(),
-                    Some("a block's value is its last expression (no `;` after it): { let y = x * 2; y }"),
-                )),
-                "for" | "loop" => Err(self.err_here(
-                    format!("there is no `{s}` loop"),
-                    Some("use while: { let i = 0; while i < n { ...; i = i + 1; } }"),
+                    "`return` is a statement and can only be used inside a block".into(),
+                    Some("a function's body is already its value (fn f(x) = x * 2); for an early exit use a block: { if x < 0 { return 0; } x * 2 }"),
                 )),
                 "else" => Err(self.err_here("`else` without a matching `if`".into(), None)),
                 "fn" => Err(self.err_here(
@@ -1400,6 +1488,60 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The `{ ... }` body of a loop; `break` and `continue` are
+    /// allowed inside it.
+    fn parse_loop_body(&mut self, after: &str, hint: &str) -> PResult<Expr> {
+        if !self.is_sym("{") {
+            return Err(self.err_here(
+                format!("expected `{{` after {after}, found {}", self.tok().show()),
+                Some(hint),
+            ));
+        }
+        self.loop_depth += 1;
+        let body = self.parse_block();
+        self.loop_depth -= 1;
+        let body = body?;
+        if self.is_sym(";") {
+            self.next();
+        }
+        Ok(body)
+    }
+
+    /// `for v in lo..hi { }`, `for v in lo..=hi { }`, `for x in xs { }`.
+    fn parse_for(&mut self) -> PResult<Stmt> {
+        self.next(); // for
+        let var = self.expect_ident("a loop variable after `for`")?;
+        if !self.is_ident("in") {
+            return Err(self.err_here(
+                format!(
+                    "expected `in` after `for {var}`, found {}",
+                    self.tok().show()
+                ),
+                Some("for i in 0..n { ... } or for x in xs { ... }"),
+            ));
+        }
+        self.next(); // in
+        let first = self.parse_expr()?;
+        let range = if self.is_sym("..") || self.is_sym("..=") {
+            let inclusive = self.is_sym("..=");
+            self.next();
+            Some((self.parse_expr()?, inclusive))
+        } else {
+            None
+        };
+        self.scopes.push(vec![var.clone()]);
+        let body = self.parse_loop_body(
+            "the `for` range",
+            "for i in 0..n { ... } (0 to n-1) or for x in xs { ... }",
+        );
+        self.scopes.pop();
+        let body = Box::new(body?);
+        Ok(match range {
+            Some((last, inclusive)) => Stmt::ForRange(var, first, last, inclusive, body),
+            None => Stmt::ForEach(var, first, body),
+        })
+    }
+
     fn parse_block(&mut self) -> PResult<Expr> {
         let open = self.next(); // '{'
         self.scopes.push(Vec::new());
@@ -1437,47 +1579,131 @@ impl<'a> Parser<'a> {
             }
             if self.is_ident("while") {
                 self.next();
-                let cond = self.parse_expr()?;
-                if !self.is_sym("{") {
-                    return Err(self.err_here(
-                        format!(
-                            "expected `{{` after the `while` condition, found {}",
-                            self.tok().show()
-                        ),
-                        Some("while c { ... }"),
-                    ));
-                }
-                let body = self.parse_block()?;
-                if self.is_sym(";") {
-                    self.next();
-                }
+                // `break` in a while condition is not allowed (as in
+                // Rust), even inside an outer loop.
+                let outer = std::mem::replace(&mut self.loop_depth, 0);
+                let cond = self.parse_expr();
+                self.loop_depth = outer;
+                let cond = cond?;
+                let body = self.parse_loop_body("the `while` condition", "while c { ... }")?;
                 stmts.push(Stmt::While(cond, Box::new(body)));
                 continue;
             }
+            if self.is_ident("loop") {
+                self.next();
+                let body = self.parse_loop_body("`loop`", "loop { ... if done { break; } }")?;
+                stmts.push(Stmt::While(Expr::Num(1), Box::new(body)));
+                continue;
+            }
+            if self.is_ident("for") {
+                stmts.push(self.parse_for()?);
+                continue;
+            }
+            if self.is_ident("break") || self.is_ident("continue") {
+                let t = self.next();
+                let word = if matches!(&t.tok, Tok::Ident(w) if w == "break") {
+                    "break"
+                } else {
+                    "continue"
+                };
+                if self.loop_depth == 0 {
+                    let d = self.diag_at(
+                        &t,
+                        format!("`{word}` outside a loop"),
+                        Some("`break` and `continue` work inside while, for and loop bodies; to leave a function early use `return`".into()),
+                    );
+                    self.sem.push(d);
+                }
+                if !self.is_sym(";") && !self.is_sym("}") {
+                    return Err(self.err_here(
+                        format!("expected `;` after `{word}`, found {}", self.tok().show()),
+                        Some("`break` takes no value here; set a variable before breaking"),
+                    ));
+                }
+                self.end_stmt(&format!("`{word}`"))?;
+                stmts.push(if word == "break" {
+                    Stmt::Break
+                } else {
+                    Stmt::Continue
+                });
+                continue;
+            }
+            if self.is_ident("return") {
+                self.next();
+                let e = if self.is_sym(";") || self.is_sym("}") {
+                    Expr::Num(0)
+                } else {
+                    self.parse_expr()?
+                };
+                self.end_stmt("the `return` value")?;
+                stmts.push(Stmt::Return(e));
+                continue;
+            }
             if let Tok::Ident(name) = self.tok().clone() {
-                if matches!(self.tok2(), Tok::Sym(s) if s == "=")
-                    && !KEYWORDS.contains(&name.as_str())
-                {
+                let assign_op = match self.tok2() {
+                    Tok::Sym(s) if s == "=" || COMPOUND_OPS.contains(&s.as_str()) => {
+                        Some(s.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(op) = assign_op.filter(|_| !KEYWORDS.contains(&name.as_str())) {
                     let t = self.next();
-                    self.next(); // =
+                    self.next(); // = or op=
                     if !self.in_scope(&name) {
                         self.scope_error(&t, &name, true);
                     }
                     let e = self.parse_expr()?;
                     self.end_stmt(&format!("the assignment to `{name}`"))?;
+                    let e = if op == "=" {
+                        e
+                    } else {
+                        Expr::Bin(
+                            op[..1].to_string(),
+                            Box::new(Expr::Var(name.clone())),
+                            Box::new(e),
+                        )
+                    };
                     stmts.push(Stmt::Assign(name, e));
                     continue;
+                }
+                let incr = match (self.tok2(), self.tok_at(2)) {
+                    (Tok::Sym(a), Tok::Sym(b)) if a == b && (a == "+" || a == "-") => {
+                        Some(a.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(op) = incr {
+                    self.next();
+                    return Err(self.err_here(
+                        format!("there is no `{op}{op}` operator"),
+                        Some(&format!("write {name} {op}= 1;")),
+                    ));
                 }
             }
             let start = self.token().clone();
             let e = self.parse_expr()?;
-            if self.is_sym("=") {
+            let compound = match self.tok() {
+                Tok::Sym(s) if COMPOUND_OPS.contains(&s.as_str()) => Some(s.clone()),
+                _ => None,
+            };
+            if self.is_sym("=") || compound.is_some() {
                 let eq = self.next();
                 match e {
                     Expr::Index(base, idx) if matches!(*base, Expr::Var(_)) => {
                         let Expr::Var(name) = *base else { unreachable!() };
                         let v = self.parse_expr()?;
                         self.end_stmt(&format!("the assignment to `{name}[...]`"))?;
+                        let v = match compound {
+                            None => v,
+                            Some(op) => Expr::Bin(
+                                op[..1].to_string(),
+                                Box::new(Expr::Index(
+                                    Box::new(Expr::Var(name.clone())),
+                                    idx.clone(),
+                                )),
+                                Box::new(v),
+                            ),
+                        };
                         stmts.push(Stmt::SetIndex(name, *idx, v));
                         continue;
                     }
@@ -1548,6 +1774,7 @@ pub fn parse_defs(src: &str) -> Result<Vec<FnDef>, Vec<Diagnostic>> {
         sem: Vec::new(),
         calls: Vec::new(),
         fn_names,
+        loop_depth: 0,
     };
     let defs = p.parse_program().map_err(|d| vec![d])?;
     let mut diags = p.sem;
@@ -1590,6 +1817,10 @@ pub fn check_program(prog: &Program) -> Vec<Diagnostic> {
         for c in &def.calls {
             let want = builtin_arity(&c.name).or_else(|| prog.get(&c.name).map(|d| d.arity()));
             let (message, hint) = match want {
+                None if c.name == "range" => (
+                    "unknown function `range`".to_string(),
+                    Some("loop over a range directly: for i in 0..n { ... } (0 to n-1), or 0..=n to include n".into()),
+                ),
                 None => (
                     format!("unknown function `{}`", c.name),
                     did_you_mean(&c.name, names.iter())
@@ -1825,7 +2056,14 @@ impl<'a> Interp<'a> {
         for (p, v) in def.params.iter().zip(vals) {
             env[0].insert(p.name.clone(), v.clone());
         }
-        let r = self.eval(&def.body, &mut env);
+        let r = match self.eval(&def.body, &mut env) {
+            Err(EvalError { flow: Some(f), .. }) => match *f {
+                Flow::Return(v) => Ok(v),
+                // The parser only allows break/continue inside loops.
+                _ => Err(EvalError::runtime("`break` or `continue` outside a loop")),
+            },
+            other => other,
+        };
         self.depth -= 1;
         self.profiler.record(&def.name, start.elapsed());
         let v = r?;
@@ -2188,6 +2426,34 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// Run one iteration of a loop body, with the loop variable (if
+    /// any) in its own scope. Ok(false) means `break`.
+    fn loop_body(
+        &mut self,
+        body: &Expr,
+        env: &mut Env,
+        var: Option<(&String, Value)>,
+    ) -> Result<bool, EvalError> {
+        let pushed = if let Some((name, v)) = var {
+            env.push(HashMap::from([(name.clone(), v)]));
+            true
+        } else {
+            false
+        };
+        let r = self.eval(body, env);
+        if pushed {
+            env.pop();
+        }
+        match r {
+            Ok(_) => Ok(true),
+            Err(e) => match e.flow.as_deref() {
+                Some(Flow::Break) => Ok(false),
+                Some(Flow::Continue) => Ok(true),
+                _ => Err(e),
+            },
+        }
+    }
+
     fn eval_block(
         &mut self,
         stmts: &[Stmt],
@@ -2299,8 +2565,64 @@ impl<'a> Interp<'a> {
                         break;
                     }
                     self.step()?;
-                    self.eval(body, env)?;
+                    if !self.loop_body(body, env, None)? {
+                        break;
+                    }
                 },
+                Stmt::ForRange(var, lo, hi, inclusive, body) => {
+                    let lo = self.eval(lo, env)?;
+                    let hi = self.eval(hi, env)?;
+                    let (Value::Int(mut i), Value::Int(hi)) = (&lo, &hi) else {
+                        let bad = if matches!(lo, Value::Int(_)) {
+                            &hi
+                        } else {
+                            &lo
+                        };
+                        return Err(EvalError::type_err(format!(
+                            "range bounds must be ints, got {}",
+                            describe(bad)
+                        )));
+                    };
+                    let hi = *hi;
+                    loop {
+                        if i > hi || (i == hi && !inclusive) {
+                            break;
+                        }
+                        self.step()?;
+                        if !self.loop_body(body, env, Some((var, Value::Int(i))))? {
+                            break;
+                        }
+                        if i == hi {
+                            break; // inclusive end, and no overflow at i64::MAX
+                        }
+                        i += 1;
+                    }
+                }
+                Stmt::ForEach(var, xs, body) => {
+                    let items = match self.eval(xs, env)? {
+                        Value::Arr(items) => items,
+                        // A string yields its bytes, as ints (like code()).
+                        Value::Str(s) => s.bytes().map(|b| Value::Int(b as i64)).collect(),
+                        other => {
+                            return Err(EvalError::type_err(format!(
+                                "cannot loop over {}: `for x in ...` takes an array or a str",
+                                describe(&other)
+                            )))
+                        }
+                    };
+                    for item in items {
+                        self.step()?;
+                        if !self.loop_body(body, env, Some((var, item)))? {
+                            break;
+                        }
+                    }
+                }
+                Stmt::Break => return Err(EvalError::flow(Flow::Break)),
+                Stmt::Continue => return Err(EvalError::flow(Flow::Continue)),
+                Stmt::Return(e) => {
+                    let v = self.eval(e, env)?;
+                    return Err(EvalError::flow(Flow::Return(v)));
+                }
                 Stmt::Expr(e) => {
                     self.eval(e, env)?;
                 }
@@ -2317,10 +2639,26 @@ impl<'a> Interp<'a> {
                 describe(rv)
             ))
         };
-        match op {
-            "==" => return Ok(Value::Int(values_equal(lv, rv) as i64)),
-            "!=" => return Ok(Value::Int(!values_equal(lv, rv) as i64)),
-            _ => {}
+        if op == "==" || op == "!=" {
+            let comparable = matches!(
+                (lv, rv),
+                (
+                    Value::Int(_) | Value::Float(_),
+                    Value::Int(_) | Value::Float(_)
+                ) | (Value::Str(_), Value::Str(_))
+                    | (Value::Arr(_), Value::Arr(_))
+            );
+            if !comparable {
+                // A str is never equal to a number; saying so beats a
+                // silent `false` (e.g. substr(s, i, 1) == 'a').
+                return Err(EvalError::type_err(format!(
+                    "cannot compare {} with {} using `{op}`",
+                    describe(lv),
+                    describe(rv)
+                )));
+            }
+            let eq = values_equal(lv, rv);
+            return Ok(Value::Int((if op == "==" { eq } else { !eq }) as i64));
         }
         match (&lv, &rv) {
             (Value::Str(a), Value::Str(b)) => {
@@ -2438,6 +2776,10 @@ mod tests {
         parse_program_diag(src).unwrap_err()
     }
 
+    fn ints(v: &[i64]) -> Value {
+        Value::Arr(v.iter().map(|x| Value::Int(*x)).collect())
+    }
+
     #[test]
     fn string_builtins() {
         assert_eq!(str_code("Az", 1), Ok(122));
@@ -2465,6 +2807,151 @@ mod tests {
             Limits::default(),
         );
         assert_eq!(e.kind, ErrKind::Runtime);
+    }
+
+    #[test]
+    fn for_loops_break_continue_return() {
+        let src = r#"
+            fn tri(n: int) -> int = { let s = 0; for i in 0..n { s += i; } s }
+            fn tri_incl(n: int) -> int = { let s = 0; for i in 1..=n { s += i; } s }
+            fn top(n: int) -> int = { let c = 0; for i in n..=9223372036854775807 { c += 1; } c }
+            fn back(n: int) -> int = { let c = 0; for i in n..0 { c += 1; } c }
+            fn reassign(n: int) -> int = { let c = 0; for i in 0..n { i = i + 100; c += 1; } c }
+            fn first_neg(xs: [int]) -> int = { for i in 0..len(xs) { if xs[i] < 0 { return i; } } -1 }
+            fn evens(xs: [int]) -> [int] = { let out = []; for x in xs { if x % 2 != 0 { continue; } out = push(out, x); } out }
+            fn until(n: int) -> int = { let i = 0; loop { if i * i > n { break; } i += 1; } i }
+            fn pairs(n: int) -> int = { let c = 0; for i in 0..n { for j in 0..n { if j > i { break; } c += 1; } } c }
+            fn skip3(n: int) -> int = { let i = 0; let s = 0; while i < n { i += 1; if i % 3 == 0 { continue; } s += i; } s }
+            fn find2(m: [[int]], t: int) -> int = { for r in 0..len(m) { for c in 0..len(m[r]) { if m[r][c] == t { return r * 10 + c; } } } -1 }
+            fn bytes(s: str) -> [int] = { let out = []; for c in s { out = push(out, c); } out }
+            fn shadow(n: int) -> int = { let i = 7; for i in 0..n { } i }
+            fn sign(x: int) -> int = { if x < 0 { return -1 } if x == 0 { return 0 } 1 }
+            fn bare(x: int) -> int = { if x > 0 { return; } 5 }
+            fn ops(x: int) -> int = { x += 3; x -= 1; x *= 10; x /= 4; x %= 7; x }
+            fn idx(xs: [int]) -> [int] = { xs[0] += 5; xs[1] *= 2; xs }
+            fn up(s: str) -> str = { let o = ""; for c in s { if c >= 'a' && c <= 'z' { o += chr(c - 32); } else { o += chr(c); } } o }
+            fn esc() -> [int] = ['\n', '\t', '\'', '\\', '"', '\0', 'A']
+            fn mean_ret(xs: [int]) -> float = { if len(xs) == 0 { return 0; } mean_arr(xs) }
+        "#;
+        let i = Value::Int;
+        assert_eq!(run(src, "tri", &[i(10)]), i(45));
+        assert_eq!(run(src, "tri_incl", &[i(10)]), i(55));
+        assert_eq!(run(src, "top", &[i(i64::MAX - 2)]), i(3));
+        assert_eq!(run(src, "back", &[i(5)]), i(0));
+        assert_eq!(run(src, "reassign", &[i(4)]), i(4));
+        assert_eq!(run(src, "first_neg", &[ints(&[3, 4, -2, 5])]), i(2));
+        assert_eq!(run(src, "first_neg", &[ints(&[1])]), i(-1));
+        assert_eq!(
+            run(src, "evens", &[ints(&[1, 2, 3, 4, 6])]),
+            ints(&[2, 4, 6])
+        );
+        assert_eq!(run(src, "until", &[i(50)]), i(8));
+        assert_eq!(run(src, "pairs", &[i(4)]), i(10));
+        assert_eq!(run(src, "skip3", &[i(7)]), i(1 + 2 + 4 + 5 + 7));
+        let m = Value::Arr(vec![ints(&[1, 2]), ints(&[3, 4, 5])]);
+        assert_eq!(run(src, "find2", &[m.clone(), i(5)]), i(12));
+        assert_eq!(run(src, "find2", &[m, i(9)]), i(-1));
+        assert_eq!(
+            run(src, "bytes", &[Value::Str("Az".into())]),
+            ints(&[65, 122])
+        );
+        assert_eq!(run(src, "shadow", &[i(3)]), i(7));
+        assert_eq!(run(src, "sign", &[i(-4)]), i(-1));
+        assert_eq!(run(src, "sign", &[i(0)]), i(0));
+        assert_eq!(run(src, "sign", &[i(4)]), i(1));
+        assert_eq!(run(src, "bare", &[i(1)]), i(0));
+        assert_eq!(run(src, "bare", &[i(-1)]), i(5));
+        assert_eq!(run(src, "ops", &[i(2)]), i(((2 + 3 - 1) * 10 / 4) % 7));
+        assert_eq!(run(src, "idx", &[ints(&[1, 2])]), ints(&[6, 4]));
+        assert_eq!(
+            run(src, "up", &[Value::Str("hi, you".into())]),
+            Value::Str("HI, YOU".into())
+        );
+        assert_eq!(run(src, "esc", &[]), ints(&[10, 9, 39, 92, 34, 0, 65]));
+        // A return value is converted to the declared type.
+        assert_eq!(run(src, "mean_ret", &[ints(&[])]), Value::Float(0.0));
+
+        // One step per call and per iteration, as for while.
+        let p = parse_program(src).unwrap();
+        let mut it = Interp::new(&p);
+        it.call_value("tri", &[i(10)]).unwrap();
+        assert_eq!(it.steps, 11);
+        it.call_value("first_neg", &[ints(&[3, 4, -2, 5])]).unwrap();
+        assert_eq!(it.steps, 4);
+
+        // Runaway loops stop on the step budget.
+        let limits = Limits {
+            max_steps: 1_000,
+            ..Limits::default()
+        };
+        let e = run_err("fn f() -> int = { loop { } 0 }", "f", &[], limits);
+        assert_eq!(e.kind, ErrKind::StepLimit);
+        let e = run_err(
+            "fn f(n: int) -> int = { let s = 0; for i in 0..n { s += 1; } s }",
+            "f",
+            &[i(i64::MAX)],
+            limits,
+        );
+        assert_eq!(e.kind, ErrKind::StepLimit);
+
+        // Type errors that point at the fix.
+        let e = run_err(
+            "fn f(s: str) -> int = { for c in s { if c == \"a\" { return 1; } } 0 }",
+            "f",
+            &[Value::Str("abc".into())],
+            Limits::default(),
+        );
+        assert_eq!(e.kind, ErrKind::Type);
+        assert!(
+            e.message.contains("cannot compare int 97 with str"),
+            "{}",
+            e.message
+        );
+        assert!(e.hint().unwrap().contains("c == 'a'"));
+        let e = run_err(
+            "fn f(n: int) -> int = { for x in n { } 0 }",
+            "f",
+            &[i(3)],
+            Limits::default(),
+        );
+        assert!(e.hint().unwrap().contains("0..n"), "{:?}", e.hint());
+        let e = run_err(
+            "fn f(n: float) -> int = { let c = 0; for i in 0..n { c += 1; } c }",
+            "f",
+            &[Value::Float(2.5)],
+            Limits::default(),
+        );
+        assert!(
+            e.message.contains("range bounds must be ints"),
+            "{}",
+            e.message
+        );
+    }
+
+    #[test]
+    fn new_syntax_errors_point_at_the_fix() {
+        let d = diags("fn f(n: int) -> int = { break; n }");
+        assert!(d[0].message.contains("`break` outside a loop"));
+        let d = diags("fn f(n: int) -> int = { while n > 0 { if n == 3 { break 5; } n -= 1; } n }");
+        assert!(d[0].message.contains("expected `;` after `break`"));
+        let d = diags("fn f(n: int) -> int = 'ab'");
+        assert!(d[0].message.contains("exactly one character"));
+        assert!(d[0].hint.as_deref().unwrap().contains("double quotes"));
+        let d = diags("fn f(n: int) -> int = '\u{e9}'");
+        assert!(d[0].message.contains("ASCII"), "{}", d[0].message);
+        let d = diags("fn f(n: int) -> int = return n");
+        assert!(d[0].hint.as_deref().unwrap().contains("already its value"));
+        let d = diags("fn f(n: int) -> int = { let s = 0; for i in range(n) { s += i; } s }");
+        assert!(d[0].hint.as_deref().unwrap().contains("for i in 0..n"));
+        let d = diags("fn f(xs: [int]) -> int = { for (i, x) in xs { } 0 }");
+        assert!(d[0].message.contains("a loop variable"), "{}", d[0].message);
+        let d = diags("fn f(n: int) -> int = { for i 0..n { } 0 }");
+        assert!(d[0].message.contains("expected `in`"), "{}", d[0].message);
+        let d = diags("fn f(n: int) -> int = { for i in 0..n { while { break; 1 } { } } 0 }");
+        assert!(d[0].message.contains("`break` outside a loop"));
+        // The loop variable is only visible in the body.
+        let d = diags("fn f(n: int) -> int = { for i in 0..n { } i }");
+        assert!(d[0].message.contains("unknown variable `i`"));
     }
 
     #[test]
@@ -2853,11 +3340,12 @@ fn set_f(xs: [float]) -> [float] = { xs[0] = 2; xs }";
             d[0].message
         );
 
-        let d = diags("fn f(x) = { x += 1; x }");
-        assert!(d[0].message.contains("compound assignment"));
+        let d = diags("fn f(x) = { x++; x }");
+        assert!(d[0].message.contains("no `++`"), "{}", d[0].message);
+        assert_eq!(d[0].hint.as_deref(), Some("write x += 1;"));
 
         let d = diags("fn f(x) = x.len()");
-        assert!(d[0].hint.as_deref().unwrap().contains("len(x)"));
+        assert!(d[0].hint.as_deref().unwrap().contains("not s.len()"));
 
         let d = diags("fn f(x) = {\n  let y = (x + 1;\n  y }");
         assert_eq!(d[0].line, 2);
