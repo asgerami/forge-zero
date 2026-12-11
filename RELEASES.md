@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/asgerami/forge-zero/main/install.sh
 ```
 
 That detects Linux/macOS + x86_64/arm64, downloads the matching asset
-for the latest release (falling back to v0.6.0 if the Releases API is
+for the latest release (falling back to v0.7.0 if the Releases API is
 unreachable), and installs to `$HOME/.local/bin` (no sudo). Windows:
 download `forge-windows-x86_64.zip` from the Releases page and put
 `forge.exe` on your PATH.
@@ -30,7 +30,7 @@ sh install.sh --from-file ./forge-linux-x86_64.tar.gz
 # or: FORGE_INSTALL_FROM_FILE=./forge-linux-x86_64.tar.gz sh install.sh
 ```
 
-## v0.7.0 (2026-12-11, tag `v0.7.0` — not yet tagged)
+## v0.7.0 (2026-12-11, tag `v0.7.0`, released)
 
 ForgeLang accepts the code models write by habit, so fewer
 `forge_eval` round trips go to fixing syntax.

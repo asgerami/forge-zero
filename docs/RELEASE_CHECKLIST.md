@@ -1,4 +1,4 @@
-# Release checklist — current state (v0.6.0 released)
+# Release checklist — current state (v0.7.0 released)
 
 ## Done
 
@@ -11,6 +11,7 @@
 - v0.5.0 released 2026-12-09, tag `v0.5.0`.
 - v0.6.0 prepared 2026-12-09 (forge_eval agent loop): version bumped to 0.6.0, fmt and clippy clean, 105 tests passing (88 unit + 17 integration) with `cargo test -j1`, `forge demo` runs in ~7 s, release binary 4.0 MB. Install fallback tag moved to `v0.5.0`.
 - v0.6.0 released 2026-12-09, tag `v0.6.0` on main merge commit `a59e981`, three assets checked, install one-liner tested. Install fallback tag moved to `v0.6.0`.
+- v0.7.0 released 2026-12-11, tag `v0.7.0` on main merge commit `f4a0e59`. Release workflow succeeded in about 2.5 minutes; assets: Linux 1.67 MB, macOS 1.50 MB, Windows 1.71 MB. Install one-liner tested in a clean temp home: `forge 0.7.0`, new syntax evaluates and compiles, and without rustc it runs interpreted with optimization reported as unavailable. Install fallback tag moved to `v0.7.0`.
 
 ## Remaining
 
