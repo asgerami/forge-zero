@@ -4,7 +4,36 @@ Measured on this VM (4 CPUs, ~7.8 GB RAM, Rust 1.100.1,
 `cargo build --release -j1`, binary `target/release/forge`).
 Numbers vary a few percent run to run; the tables below are one full
 `forge demo` run and one separate `forge bench` run the same day.
-Latest version first (v0.6.0); older versions below for comparison.
+Latest version first (v0.7.0); older versions below for comparison.
+
+## v0.7.0 (for loops, break/continue/return, +=, char literals)
+
+4-CPU Linux VM, Rust 1.97, binary 4,016,760 bytes (4.0 MB). Likely a
+different host CPU than the v0.6.0 run: the compiled column is
+unchanged, but hand-written Rust is 1.5–3x faster here, so opt/hand
+went from 2–5x to 3.5–14x. The new syntax does not change the code
+`forge bench` compiles.
+
+```
+function   arg                     interpreted    optimized hand-written   speedup   opt/hand
+fib        25                         95.41 ms     561.8 us     155.5 us    169.8x      3.61x
+sum        10000                       2.51 ms       6.9 us       660 ns    365.2x     10.41x
+is_prime   7919                        19.6 us       208 ns       134 ns     94.2x      1.55x
+float_sum  1000                       211.4 us       2.2 us       160 ns     97.6x     13.53x
+float_mean 10, 20, 30, 40               456 ns       110 ns         0 ns      4.1x       NaNx
+str_len    hello forge zero             274 ns        99 ns         0 ns      2.8x       NaNx
+concat_len hello , forge                510 ns       134 ns        30 ns      3.8x      4.47x
+arr_total  [1, 2, 3, 4, 5, 6, …         426 ns       254 ns         7 ns      1.7x     36.29x
+arr_mean   [1.5, 2.5, 3.5, 4.5]         368 ns       180 ns        10 ns      2.0x     18.00x
+arr_sum_n  10                           3.0 us        90 ns         2 ns     32.9x     45.00x
+hand-written = same algorithm, written by hand in Rust, with no limits. Compiled ForgeLang counts every call and loop
+iteration against its step budget (so it cannot hang, and so the proof can compare step counts), which costs
+a few ns per step and blocks some loop optimizations: opt/hand is the price of that guarantee.
+```
+
+`forge demo` section 8 now writes `words` with `for c in s`: 72 KB
+of text, interpreted 16 ms, compiled 97 us (191x); the proof agreed
+on 838 inputs, plus 171 where both engines failed the same way.
 
 ## v0.6.0 (agent loop) — `forge bench` and `forge demo` section 8
 

@@ -30,7 +30,36 @@ sh install.sh --from-file ./forge-linux-x86_64.tar.gz
 # or: FORGE_INSTALL_FROM_FILE=./forge-linux-x86_64.tar.gz sh install.sh
 ```
 
-## Unreleased
+## v0.7.0 (2026-12-11, tag `v0.7.0` — not yet tagged)
+
+ForgeLang accepts the code models write by habit, so fewer
+`forge_eval` round trips go to fixing syntax.
+
+- `for i in 0..n { }`, `for i in 0..=n { }`, `for x in xs { }`, and
+  `for c in s { }` over the bytes of a string (as ints). The bounds
+  or the array are evaluated once; one step per iteration, as for
+  `while`.
+- `loop { }`, `break`, `continue`, and early `return` (`return e;`,
+  or `return;` for 0). A returned value is converted to the declared
+  return type, as the body's value is.
+- Compound assignment: `x += e`, `-=`, `*=`, `/=`, `%=`, also on
+  array elements (`xs[i] += 1`). `s += t` appends in place.
+- Char literals: `'a'`, `'\n'`, `'\''` and friends are ints (the byte
+  value), so they compare with `code(s, i)` and `for c in s`.
+- Comparing values of different kinds with `==` / `!=` (a str with a
+  number, say) is now a type error with a hint, instead of `false`.
+  This catches `substr(s, i, 1) == 'a'`. Such comparisons are not
+  compiled.
+- All of the above compile to Rust and are proven like everything
+  else: same values, same step counts. `return` compiles to a labeled
+  block break, so the call depth is restored after an early return.
+- New hints for `i++`, `range(n)`, `s.len()` / `xs.push(x)`,
+  `break 5`, and multi-character `'abc'` literals. The MCP server's
+  ForgeLang cheat sheet and SKILL.md describe the new syntax.
+- The demo's agent loop now stumbles on `s.len()` (attempt 1) and a
+  logic bug (attempt 2) before passing.
+
+Also in this release (cleanup for new users):
 
 - Compiled libraries are written to the per-user cache dir
   (`~/.cache/forge-zero/opt` on Linux, `~/Library/Caches/forge-zero/opt`

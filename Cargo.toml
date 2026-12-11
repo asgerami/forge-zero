@@ -1,6 +1,6 @@
 [package]
 name = "forge-zero"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Local MCP server and CLI that lets AI agents run code safely: a WASM sandbox, plus a small language whose hot functions are compiled to Rust and proven equivalent before they are swapped in"
 license = "MIT"

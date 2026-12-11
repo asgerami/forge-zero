@@ -46,7 +46,7 @@ pub fn abi_type_ok(ty: &Type) -> bool {
     }
 }
 
-const PRELUDE: &str = r#"#![allow(dead_code, unused_variables, unused_mut, unused_parens, unused_braces, non_snake_case, unreachable_code, unused_assignments, unused_imports, clippy::all)]
+const PRELUDE: &str = r#"#![allow(dead_code, unused_variables, unused_mut, unused_parens, unused_braces, non_snake_case, unreachable_code, unused_assignments, unused_imports, unused_labels, clippy::all)]
 use std::time::{Duration, Instant};
 
 #[repr(C)]
@@ -280,6 +280,9 @@ struct Gen<'a> {
     tmp: usize,
     /// The function being generated, for error messages.
     current: String,
+    /// Its return type, for `return` statements.
+    ret: Type,
+    ret_annotated: bool,
 }
 
 fn param_ty(def: &FnDef, i: usize) -> Type {
@@ -566,20 +569,55 @@ impl<'a> Gen<'a> {
                 }
                 Stmt::While(c, body) => {
                     let cond = self.truthy(c, env)?;
-                    let mut inner = String::new();
-                    match &**body {
-                        Expr::Block(bs, tail) => {
-                            let mut env2 = env.clone();
-                            self.stmts(bs, &mut env2, &mut inner)?;
-                            let (tc, _) = self.expr(tail, &env2)?;
-                            inner.push_str(&format!("let _ = {tc}; "));
-                        }
-                        other => {
-                            let (tc, _) = self.expr(other, env)?;
-                            inner.push_str(&format!("let _ = {tc}; "));
-                        }
+                    let inner = self.loop_body(body, env, None)?;
+                    out.push_str(&format!("while {cond} {{ {inner}}} "));
+                }
+                Stmt::ForRange(v, lo, hi, inclusive, body) => {
+                    let (lc, lt) = self.expr(lo, env)?;
+                    let (hc, ht) = self.expr(hi, env)?;
+                    if lt != Type::Int || ht != Type::Int {
+                        return Err(self.unsupported(format!(
+                            "range bounds are {} and {}, not ints",
+                            lt.name(),
+                            ht.name()
+                        )));
                     }
-                    out.push_str(&format!("while {cond} {{ h_step(bb); {inner}}} "));
+                    let inner = self.loop_body(body, env, Some((v, Type::Int)))?;
+                    let (tl, th) = (self.tmp(), self.tmp());
+                    let dots = if *inclusive { "..=" } else { ".." };
+                    out.push_str(&format!(
+                        "{{ let {tl}: i64 = {lc}; let {th}: i64 = {hc}; for mut v_{v} in {tl}{dots}{th} {{ {inner}}} }} "
+                    ));
+                }
+                Stmt::ForEach(v, xs, body) => {
+                    let (xc, xt) = self.expr(xs, env)?;
+                    if xt == Type::Str {
+                        // Bytes, as ints, like the interpreter.
+                        let inner = self.loop_body(body, env, Some((v, Type::Int)))?;
+                        let (t, b) = (self.tmp(), self.tmp());
+                        out.push_str(&format!(
+                            "{{ let {t}: Vec<u8> = ({xc}).into_bytes(); for {b} in {t} {{ let mut v_{v}: i64 = {b} as i64; {inner}}} }} "
+                        ));
+                        continue;
+                    }
+                    let Type::Arr(elem) = xt else {
+                        return Err(
+                            self.unsupported(format!("`for {v} in ...` over a {}", xt.name()))
+                        );
+                    };
+                    let inner = self.loop_body(body, env, Some((v, *elem.clone())))?;
+                    let t = self.tmp();
+                    out.push_str(&format!(
+                        "{{ let {t}: {} = {xc}; for mut v_{v} in {t} {{ {inner}}} }} ",
+                        Type::Arr(elem).rust()
+                    ));
+                }
+                Stmt::Break => out.push_str("break; "),
+                Stmt::Continue => out.push_str("continue; "),
+                Stmt::Return(e) => {
+                    let (c, t) = self.expr(e, env)?;
+                    let c = self.to_ret(c, &t, "the `return` value")?;
+                    out.push_str(&format!("break 'fbody {c}; "));
                 }
                 Stmt::Expr(e) => {
                     let (c, _) = self.expr(e, env)?;
@@ -775,15 +813,14 @@ impl<'a> Gen<'a> {
                     format!("(({} {op} {}) as i64)", f(&t1, &lt), f(&t2, &rt))
                 } else if lt == rt {
                     format!("(({t1} {op} {t2}) as i64)")
-                } else if matches!((&lt, &rt), (Type::Arr(_), Type::Arr(_))) {
+                } else {
+                    // Arrays of different element types, or a str
+                    // with a number (a type error in the interpreter).
                     return Err(self.unsupported(format!(
                         "comparing {} with {}",
                         lt.name(),
                         rt.name()
                     )));
-                } else {
-                    // Different kinds of value are never equal.
-                    format!("({}i64)", (op == "!=") as i64)
                 };
                 Ok((wrap(body), Type::Int))
             }
@@ -828,8 +865,56 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Convert a value of type `t` to the function's return type.
+    fn to_ret(&self, code: String, t: &Type, what: &str) -> Result<String, String> {
+        convert(code, t, &self.ret).ok_or_else(|| {
+            if self.ret_annotated {
+                self.unsupported(format!(
+                    "{what} is a {} but the function is declared -> {}",
+                    t.name(),
+                    self.ret.name()
+                ))
+            } else {
+                self.unsupported(format!(
+                    "it returns a {} but has no return type; add -> {} to optimize it",
+                    t.name(),
+                    t.name()
+                ))
+            }
+        })
+    }
+
+    /// The Rust statements for one loop iteration: a step, then the
+    /// body, with `extra` (the loop variable) in scope.
+    fn loop_body(
+        &mut self,
+        body: &Expr,
+        env: &Env,
+        extra: Option<(&str, Type)>,
+    ) -> Result<String, String> {
+        let mut env2 = env.clone();
+        if let Some((n, t)) = extra {
+            env2.insert(n.to_string(), t);
+        }
+        let mut inner = String::from("h_step(bb); ");
+        match body {
+            Expr::Block(bs, tail) => {
+                self.stmts(bs, &mut env2, &mut inner)?;
+                let (tc, _) = self.expr(tail, &env2)?;
+                inner.push_str(&format!("let _ = {tc}; "));
+            }
+            other => {
+                let (tc, _) = self.expr(other, &env2)?;
+                inner.push_str(&format!("let _ = {tc}; "));
+            }
+        }
+        Ok(inner)
+    }
+
     fn function(&mut self, def: &FnDef) -> Result<String, String> {
         self.current = def.name.clone();
+        self.ret = def.ret.clone();
+        self.ret_annotated = def.ret_annotated;
         let mut env = Env::new();
         let mut params = Vec::new();
         for p in &def.params {
@@ -837,23 +922,11 @@ impl<'a> Gen<'a> {
             params.push(format!("mut v_{}: {}", p.name, p.ty.rust()));
         }
         let (body, bt) = self.expr(&def.body, &env)?;
-        let body = convert(body, &bt, &def.ret).ok_or_else(|| {
-            if def.ret_annotated {
-                self.unsupported(format!(
-                    "the body is a {} but the function is declared -> {}",
-                    bt.name(),
-                    def.ret.name()
-                ))
-            } else {
-                self.unsupported(format!(
-                    "it returns a {} but has no return type; add -> {} to optimize it",
-                    bt.name(),
-                    bt.name()
-                ))
-            }
-        })?;
+        let body = self.to_ret(body, &bt, "the body")?;
+        // `return e` is `break 'fbody e`, so the depth is still
+        // restored after an early return.
         Ok(format!(
-            "fn f_{}(bb: &mut B{}{}) -> {} {{\n    h_enter(bb);\n    let r: {} = {body};\n    bb.depth -= 1;\n    r\n}}\n",
+            "fn f_{}(bb: &mut B{}{}) -> {} {{\n    h_enter(bb);\n    let r: {} = 'fbody: {{ {body} }};\n    bb.depth -= 1;\n    r\n}}\n",
             def.name,
             if params.is_empty() { "" } else { ", " },
             params.join(", "),
@@ -933,6 +1006,8 @@ pub fn gen_rust(program: &Program, root: &str) -> Result<String, String> {
         prog: program,
         tmp: 0,
         current: root.to_string(),
+        ret: Type::Int,
+        ret_annotated: false,
     };
     let mut out = PRELUDE.replace("ABI_VERSION_VALUE", &ABI_VERSION.to_string());
     for name in program.reachable(root) {

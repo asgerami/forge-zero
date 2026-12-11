@@ -1693,6 +1693,81 @@ mod tests {
         assert_eq!(got, Value::Str("[1,2,4] mean=2.3333333333333335".into()));
     }
 
+    /// for / loop / break / continue / return / op= / char literals
+    /// compile, prove, and give the interpreter's values and steps.
+    #[test]
+    fn optimize_loops_and_early_returns() {
+        let src = r#"
+            fn tri_incl(n: int) -> int = { let s = 0; for i in 1..=n { s += i; } s }
+            fn first_neg(xs: [int]) -> int = { for i in 0..len(xs) { if xs[i] < 0 { return i; } } -1 }
+            fn evens(xs: [int]) -> [int] = { let out = []; for x in xs { if x % 2 != 0 { continue; } out = push(out, x); } out }
+            fn until(n: int) -> int = { let i = 0; loop { if i * i > n { break; } i += 1; } i }
+            fn pairs(n: int) -> int = { let c = 0; for i in 0..n { for j in 0..n { if j > i { break; } c += 1; } } c }
+            fn vowels(s: str) -> int = { let n = 0; for c in s { if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' { n += 1; } } n }
+            fn shout(s: str) -> str = { let o = ""; for c in s { if c >= 'a' && c <= 'z' { o += chr(c - 32); } else { o += chr(c); } } o }
+            fn scale(xs: [float], k: float) -> [float] = { for i in 0..len(xs) { xs[i] *= k; } xs }
+            fn mean_ret(xs: [int]) -> float = { if len(xs) == 0 { return 0; } mean_arr(xs) }
+            fn sign(x: int) -> int = { if x < 0 { return -1 } if x == 0 { return 0 } 1 }
+            fn signs(n: int) -> int = { let s = 0; for i in 0..n { s += sign(i - 3); } s }
+        "#;
+        let prog = parse_program(src).unwrap();
+        let reg = Registry::new();
+        for name in [
+            "tri_incl",
+            "first_neg",
+            "evens",
+            "until",
+            "pairs",
+            "vowels",
+            "shout",
+            "scale",
+            "mean_ret",
+            "signs",
+        ] {
+            let rep = prove_and_swap(&reg, &prog, name).unwrap();
+            assert!(rep.swapped, "{name}: {:?}", rep.reason);
+            assert_eq!(rep.mismatches, 0, "{name}");
+        }
+        let cases: Vec<(&str, Vec<Value>)> = vec![
+            ("tri_incl", vec![Value::Int(100)]),
+            ("first_neg", vec![ints(&[3, 4, -2, 5])]),
+            ("evens", vec![ints(&[1, 2, 3, 4, 6])]),
+            ("until", vec![Value::Int(50)]),
+            ("pairs", vec![Value::Int(6)]),
+            ("vowels", vec![Value::Str("education".into())]),
+            ("shout", vec![Value::Str("Hello, world".into())]),
+            (
+                "scale",
+                vec![
+                    Value::Arr(vec![Value::Float(1.5), Value::Float(2.0)]),
+                    Value::Float(3.0),
+                ],
+            ),
+            ("mean_ret", vec![ints(&[])]),
+            ("signs", vec![Value::Int(10)]),
+        ];
+        for (name, args) in cases {
+            let mut it = Interp::new(&prog);
+            let want = it.call_value(name, &args).unwrap();
+            let (got, steps) = reg
+                .call_budgeted(name, &args, NativeBudget::fresh(Limits::default()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, want, "{name}");
+            assert_eq!(steps, it.steps, "{name}: step counts differ");
+        }
+        // An early return still restores the call depth: 5000 calls
+        // to `sign` in a row stay far below the depth limit of 2000.
+        let r = reg
+            .call_budgeted(
+                "signs",
+                &[Value::Int(5_000)],
+                NativeBudget::fresh(Limits::default()),
+            )
+            .unwrap();
+        assert_eq!(r.unwrap().0, Value::Int(5_000 - 3 - 3 - 1));
+    }
+
     #[test]
     fn compiled_code_honours_the_step_budget_and_never_crashes() {
         let src = r#"
